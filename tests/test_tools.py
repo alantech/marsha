@@ -426,7 +426,7 @@ def test_backend_layers_tools_on_the_agnostic_base() -> None:
     assert set(cmds) == AGNOSTIC | PY_REGISTRY | ENV | \
         {'git', 'notes', 'write-file', 'replace-lines-in-file',
          'remove-lines-from-file', 'append-file', 'run', 'todo',
-         'review-request', 'punt'}
+         'review-request', 'punt', 'delegate'}
     assert {c.name for c in cmds.values() if c.category == tools.CATEGORY_WEB} \
         == {'web-search', 'view-web-page'}
     assert {c.name for c in cmds.values() if c.category == tools.CATEGORY_REGISTRY} == PY_REGISTRY
@@ -3890,3 +3890,250 @@ def test_claude_mapper_accepts_conversation() -> None:
     assert seen['query']['messages'] == [{'role': 'user', 'content': 'a'},
                                          {'role': 'assistant', 'content': 'b'},
                                          {'role': 'user', 'content': 'c'}]
+
+
+# --- delegation: parallel sub-implementors ----------------------------------------
+
+
+def _delegate_parent_ctx(tmp_path: Any) -> Any:
+    # A minimal implementor context: a git working tree, spec text, and one completed
+    # todo item (the implementor's `$ finished` is todo-gated).
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+    subprocess.run(['git', 'config', 'user.email', 't@t'], cwd=repo, check=True)
+    subprocess.run(['git', 'config', 'user.name', 't'], cwd=repo, check=True)
+    (repo / 'a.py').write_text('A = 1\n')
+    (repo / 'c.py').write_text('C = 3\n')
+    subprocess.run(['git', 'add', 'a.py', 'c.py'], cwd=repo, check=True)
+    subprocess.run(['git', 'commit', '-qm', 'init'], cwd=repo, check=True)
+    ctx = tools.ToolContext(phase='implement', workdir=str(repo), base_ref='HEAD',
+                            spec_text='The locked spec.')
+    item = tools.add_todo_item(ctx, 'Implement and test the requested change.')
+    item.completed = True
+    return ctx
+
+
+def test_delegate_phase_categories() -> None:
+    implement = tools.build_commands(tools.ToolContext(phase='implement'))
+    assert 'delegate' in implement
+    safe = tools.build_commands(tools.ToolContext(phase='implement-safe'))
+    assert 'delegate' not in safe and 'run' not in safe
+    sub = tools.build_commands(tools.ToolContext(phase='delegate',
+                                                 completion_mode='submit'))
+    for present in ('submit', 'write-file', 'read-file', 'git', 'notes', 'calc'):
+        assert present in sub, present
+    for absent in ('run', 'web-search', 'todo', 'review-request', 'punt', 'delegate'):
+        assert absent not in sub, absent
+
+
+def test_delegate_claims_parsing(tmp_path: Any) -> None:
+    ctx = _delegate_parent_ctx(tmp_path)
+    assert tools._delegate_claims(['a.py', 'fix the off-by-one'], ctx) == ['a.py']
+    assert tools._delegate_claims(['a.py', 'c.py', 'implement X and test it'], ctx) == \
+        ['a.py', 'c.py']
+    assert tools._delegate_claims(['a.py', 'a.py', 'task text'], ctx) == ['a.py']
+    out = tools._delegate_claims([], ctx)
+    assert isinstance(out, str) and out.startswith('error:')
+    out = tools._delegate_claims(['a.py'], ctx)
+    assert isinstance(out, str) and 'task' in out
+    # Unquoted multi-word tasks split into path-shaped tokens: refused, not misread.
+    out = tools._delegate_claims(['a.py', 'add', 'retry', 'logic'], ctx)
+    assert isinstance(out, str) and 'quoted' in out
+    # Escaping the working tree is refused.
+    out = tools._delegate_claims(['../outside.py', 'task text'], ctx)
+    assert isinstance(out, str) and 'outside the working tree' in out
+
+
+def test_delegate_spawn_contract(tmp_path: Any) -> None:
+    ctx = _delegate_parent_ctx(tmp_path)
+    captured: dict[str, Any] = {}
+
+    async def fake_run_with_tools(mapper: Any, request: str,
+                                  tool_ctx: Any, **kwargs: Any) -> str:
+        captured['request'] = request
+        captured['ctx'] = tool_ctx
+        captured['rounds'] = kwargs.get('max_rounds')
+        captured['failures'] = kwargs.get('max_consecutive_failures')
+        return 'changed a.py: added retry handling'
+
+    with patch.object(tools, 'get_mapper', return_value=object()), \
+            patch.object(tools, 'run_with_tools', new=fake_run_with_tools):
+        out = asyncio.run(tools.delegate_tool(
+            ['a.py', 'add retry handling and a regression test'], ctx))
+    assert out == 'delegate completed for a.py:\nchanged a.py: added retry handling'
+    sub = captured['ctx']
+    assert sub.phase == 'delegate'
+    assert sub.write_scope == frozenset({'a.py'})
+    assert sub.completion_mode == 'submit'
+    assert sub.run_whitelist is None and sub.no_network == ctx.no_network
+    assert sub.read_cache is ctx.read_cache
+    assert sub.spec_text == 'The locked spec.' and sub.base_ref == 'HEAD'
+    assert captured['rounds'] == tools.MAX_DELEGATE_ROUNDS
+    assert captured['failures'] == tools.MAX_DELEGATE_CONSECUTIVE_FAILURES
+    request = captured['request']
+    assert 'add retry handling and a regression test' in request
+    assert '- `a.py`' in request and 'Locked specification' in request
+    sub_cmds = tools.build_commands(sub)
+    assert 'submit' in sub_cmds and 'write-file' in sub_cmds
+    assert 'run' not in sub_cmds and 'delegate' not in sub_cmds
+    # The sub-agent's tool instructions carry its own terminal, not `$ finished`.
+    assert '$ submit' in tools.tool_instructions(sub)
+
+
+def test_delegate_write_scope_enforced(tmp_path: Any) -> None:
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    (repo / 'a.py').write_text('A = 1\n')
+    scoped = tools.ToolContext(phase='delegate', workdir=str(repo),
+                               write_scope=frozenset({'a.py'}),
+                               completion_mode='submit')
+    out = asyncio.run(tools.write_file_tool(['b.py', 'B = 2\n'], scoped))
+    assert out.startswith('error:') and 'delegated file scope' in out
+    assert not (repo / 'b.py').exists()
+    out = asyncio.run(tools.write_file_tool(['a.py', 'A = 2\n'], scoped))
+    assert out.startswith('wrote') and (repo / 'a.py').read_text() == 'A = 2\n'
+    # The line tools share the same scope gate.
+    out = asyncio.run(tools.replace_lines_tool(
+        ['b.py', '1..1', 'B = 3\n'], scoped))
+    assert out.startswith('error:') and 'delegated file scope' in out
+    # An unrestricted context (write_scope None) is unaffected.
+    unscoped = tools.ToolContext(phase='delegate', workdir=str(repo))
+    assert asyncio.run(
+        tools.write_file_tool(['b.py', 'B = 2\n'], unscoped)).startswith('wrote')
+
+
+def test_delegate_batch_rejects_overlapping_claims_and_runs_in_parallel(tmp_path: Any) -> None:
+    ctx = _delegate_parent_ctx(tmp_path)
+    mapper = ScriptedMapper([
+        '$ delegate a.py "task one"\n'
+        '$ delegate a.py c.py "task two"\n'
+        '$ delegate c.py "task three"',
+        DOC + '\n$ finished'])
+    state = {'active': 0, 'max_active': 0, 'launches': 0}
+
+    async def fake_run_with_tools(mapper: Any, request: str,
+                                  tool_ctx: Any, **kwargs: Any) -> str:
+        state['active'] += 1
+        state['max_active'] = max(state['max_active'], state['active'])
+        state['launches'] += 1
+        await asyncio.sleep(0.02)
+        state['active'] -= 1
+        return f'report for {sorted(tool_ctx.write_scope)}'
+
+    real_run_with_tools = tools.run_with_tools
+    with patch.object(tools, 'get_mapper', return_value=object()), \
+            patch.object(tools, 'run_with_tools', new=fake_run_with_tools):
+        out = asyncio.run(real_run_with_tools(mapper, 'REQ', ctx))
+    assert out == DOC
+    # The overlapping delegate (a.py + c.py) was refused; the other two launched.
+    assert state['launches'] == 2
+    # ...concurrently: both were in flight at once.
+    assert state['max_active'] == 2
+    followup = mapper.calls[1][-1]['content']
+    assert 'already claimed by another delegate' in followup
+    assert 'report for [\'a.py\']' in followup
+    assert 'report for [\'c.py\']' in followup
+    assert '[tool:delegate]' in followup
+
+
+def test_delegate_batch_blocks_run_and_claimed_writes(tmp_path: Any) -> None:
+    ctx = _delegate_parent_ctx(tmp_path)
+    before = (ctx.workdir and open(os.path.join(ctx.workdir, 'a.py')).read())
+    mapper = ScriptedMapper([
+        '$ delegate a.py "task one"\n'
+        '$ run pytest -q\n'
+        '$ write-file a.py "A = 99"',
+        DOC + '\n$ finished'])
+
+    async def fake_run_with_tools(mapper: Any, request: str,
+                                  tool_ctx: Any, **kwargs: Any) -> str:
+        return 'report'
+
+    real_run_with_tools = tools.run_with_tools
+    with patch.object(tools, 'get_mapper', return_value=object()), \
+            patch.object(tools, 'run_with_tools', new=fake_run_with_tools):
+        out = asyncio.run(real_run_with_tools(mapper, 'REQ', ctx))
+    assert out == DOC
+    followup = mapper.calls[1][-1]['content']
+    assert 'run is unavailable while delegates run' in followup
+    assert 'is claimed by a delegate running in this batch' in followup
+    # The refused write did not touch the claimed file.
+    with open(os.path.join(ctx.workdir, 'a.py')) as f:
+        assert f.read() == before
+    assert 'report' in followup
+
+
+def test_delegate_subagent_uses_submit_terminal_and_reports_back(tmp_path: Any) -> None:
+    # The nested loop is the REAL one: the sub-agent's commandless response is bounced
+    # (submit mode) and its `$ submit` payload is what the parent receives.
+    ctx = _delegate_parent_ctx(tmp_path)
+    parent = ScriptedMapper([
+        '$ delegate a.py "task one"',
+        DOC + '\n$ finished'])
+    sub = ScriptedMapper([
+        'I am working on a.py and have no command yet.',
+        f'$ submit {tools.LITERAL_BLOCK_OPEN}\nchanged a.py: added retry\n'
+        f'{tools.LITERAL_BLOCK_CLOSE}'])
+    systems: list[str] = []
+
+    def fake_get_mapper(system: Any, **kwargs: Any) -> Any:
+        systems.append(system)
+        return sub
+
+    with patch.object(tools, 'get_mapper', new=fake_get_mapper):
+        out = asyncio.run(tools.run_with_tools(parent, 'REQ', ctx))
+    assert out == DOC
+    assert len(sub.calls) == 2
+    sub_request = sub.calls[0][0]['content']
+    assert 'Your file scope' in sub_request and '- `a.py`' in sub_request
+    assert 'task one' in sub_request
+    assert '$ submit' in systems[0]
+    followup = parent.calls[1][-1]['content']
+    assert 'delegate completed for a.py:' in followup
+    assert 'changed a.py: added retry' in followup
+
+
+def test_delegate_subagent_writes_claimed_files_in_real_loop(tmp_path: Any) -> None:
+    # The full path with the REAL nested tool loop: the sub-agent's out-of-scope write is
+    # refused by the scope gate, its in-scope write lands in the shared working tree, and its
+    # report reaches the parent.
+    ctx = _delegate_parent_ctx(tmp_path)
+    parent = ScriptedMapper([
+        '$ delegate a.py "task one"',
+        DOC + '\n$ finished'])
+    sub = ScriptedMapper([
+        '$ write-file c.py "C = 9"',
+        ('$ write-file a.py '
+         f'{tools.LITERAL_BLOCK_OPEN}A = 2\n{tools.LITERAL_BLOCK_CLOSE}'),
+        f'$ submit {tools.LITERAL_BLOCK_OPEN}\nchanged a.py\n{tools.LITERAL_BLOCK_CLOSE}'])
+
+    with patch.object(tools, 'get_mapper', return_value=sub):
+        out = asyncio.run(tools.run_with_tools(parent, 'REQ', ctx))
+    assert out == DOC
+    assert len(sub.calls) == 3
+    # The refused write never touched the sibling file; the in-scope write landed.
+    assert open(os.path.join(ctx.workdir, 'c.py')).read() == 'C = 3\n'
+    assert open(os.path.join(ctx.workdir, 'a.py')).read() == 'A = 2\n'
+    # The sub-agent saw the scope refusal in its own tool result.
+    refused = sub.calls[1][-1]['content']
+    assert 'delegated file scope' in refused
+    followup = parent.calls[1][-1]['content']
+    assert 'delegate completed for a.py:' in followup
+    assert 'changed a.py' in followup
+
+
+def test_delegate_failure_returns_error_to_parent(tmp_path: Any) -> None:
+    # A sub-agent that never reaches its terminal exhausts its protocol budget; the
+    # delegate reports the failure as an error to the parent instead of killing the run.
+    ctx = _delegate_parent_ctx(tmp_path)
+    parent = ScriptedMapper([
+        '$ delegate a.py "task one"',
+        DOC + '\n$ finished'])
+    sub = ScriptedMapper(['stuck in a loop'] * (tools.MAX_PROTOCOL_BOUNCES + 1))
+
+    with patch.object(tools, 'get_mapper', return_value=sub):
+        out = asyncio.run(tools.run_with_tools(parent, 'REQ', ctx))
+    assert out == DOC
+    followup = parent.calls[1][-1]['content']
+    assert 'the delegate failed' in followup

@@ -220,6 +220,11 @@ CATEGORY_REVIEW_SUBMISSION = 'review-submission'
 # stage's final result (JSON, findings, verdicts, repository context) in a literal block.
 CATEGORY_SUBMIT = 'submit'
 CATEGORY_PUNT = 'punt'
+# The implementor's delegation tool: spawn a sub-implementor that works a disjoint file set in
+# parallel (its own nested tool loop, write tools scoped to its claimed files, no run tool).
+# Implement phase only — safe mode keeps the model surface minimal, and a delegate cannot
+# delegate again (the sub-agent's phase has no delegate category).
+CATEGORY_DELEGATE = 'delegate'
 
 _BASE_CATEGORIES = {CATEGORY_REGISTRY, CATEGORY_WEB,
                     CATEGORY_COMPUTATION, CATEGORY_READ}
@@ -239,12 +244,21 @@ PHASE_CATEGORIES = {
     'refine': {CATEGORY_GIT, CATEGORY_NOTES, CATEGORY_READ, CATEGORY_WEB},
     'implement': _BASE_CATEGORIES | {CATEGORY_GIT, CATEGORY_NOTES,
                                      CATEGORY_WRITE, CATEGORY_RUN, CATEGORY_TODO,
-                                     CATEGORY_REVIEW_REQUEST, CATEGORY_PUNT},
+                                     CATEGORY_REVIEW_REQUEST, CATEGORY_PUNT,
+                                     CATEGORY_DELEGATE},
     # Safe mode drops network categories, installed-env introspection, and the run tool. The
     # harness alone runs validation after explicit user approval; letting the model execute tests
-    # it wrote would bypass that approval and could access the network.
+    # it wrote would bypass that approval and could access the network. Delegation is dropped
+    # too: safe mode keeps the model surface minimal.
     'implement-safe': {CATEGORY_COMPUTATION, CATEGORY_READ, CATEGORY_GIT,
                        CATEGORY_NOTES, CATEGORY_WRITE, CATEGORY_TODO},
+    # A delegated sub-implementor (spawned by the implement phase's `delegate` tool): read,
+    # read-only git, notes, sandboxed computation, and writes restricted to its claimed files
+    # (write_scope). No run tool — the parent integrates the results and runs validation — no
+    # network, no todo list, no review-request, no punt, and no delegate (no recursion).
+    # Terminates with `$ submit` (completion_mode='submit').
+    'delegate': {CATEGORY_COMPUTATION, CATEGORY_READ, CATEGORY_GIT,
+                 CATEGORY_NOTES, CATEGORY_WRITE},
 }
 
 # A fake-terminal handler: takes the parsed args (and, for paginating commands, a `page=`
@@ -377,6 +391,11 @@ class ToolContext:
     # findings, verdicts, or repository context), validated by the caller. Explicit per call
     # site: several such stages also use phase='review'.
     completion_mode: CompletionMode = 'finished'
+    # Write scope for delegated sub-implementors: the set of working-tree-relative paths the
+    # context may modify. None (the default) means unrestricted — every non-delegate context.
+    # The write-family tools refuse any target outside the set, which is what keeps
+    # concurrently running delegates from clobbering each other's files.
+    write_scope: frozenset[str] | None = None
 
 
 @dataclasses.dataclass
@@ -2131,7 +2150,7 @@ async def write_file_tool(args: list[str], ctx: ToolContext | None = None) -> st
         return 'error: write-file has no working tree to write into.'
     path = args[0]
     content = _decode_content_args(args[1:])
-    resolved = _resolve_write_target(root, path, 'write-file')
+    resolved = _resolve_write_target(root, path, 'write-file', ctx)
     if isinstance(resolved, str):
         return resolved
     target, rel = resolved
@@ -2162,7 +2181,7 @@ async def edit_file_tool(args: list[str], ctx: ToolContext | None = None) -> str
         return 'error: edit-file has no working tree to edit into.'
     path = args[0]
     diff_text = _decode_content_args(args[1:2])
-    resolved = _resolve_write_target(root, path, 'edit-file')
+    resolved = _resolve_write_target(root, path, 'edit-file', ctx)
     if isinstance(resolved, str):
         return resolved
     target, rel = resolved
@@ -2224,10 +2243,11 @@ def _parse_line_range(arg: str) -> tuple[int, int] | None:
     return (start, end)
 
 
-def _resolve_write_target(root: str, path: str,
-                          tool: str) -> tuple[str, str] | str:
+def _resolve_write_target(root: str, path: str, tool: str,
+                          ctx: ToolContext | None = None) -> tuple[str, str] | str:
     # Shared path resolution + boundary checks for the write-family tools.
-    # Returns (target, rel) on success or an error string.
+    # Returns (target, rel) on success or an error string. A context with a write_scope
+    # (a delegated sub-implementor) is additionally confined to its claimed files.
     target = os.path.normpath(os.path.join(root, path))
     if target != root and not target.startswith(root + os.sep):
         return f'error: {tool} cannot write outside the working tree: {path}'
@@ -2239,7 +2259,13 @@ def _resolve_write_target(root: str, path: str,
     if any((part.rstrip(' .') if os.name == 'nt' else part).casefold() == '.git'
            for part in path_parts):
         return f'error: {tool} cannot modify Git metadata: {path}'
-    return (target, os.path.relpath(target, root))
+    rel = os.path.relpath(target, root)
+    if ctx is not None and ctx.write_scope is not None and rel not in ctx.write_scope:
+        allowed = ', '.join(sorted(ctx.write_scope))
+        return (f'error: {tool} cannot modify {path}: it is outside your delegated file '
+                f'scope ({allowed}). Modify only the files your delegation named, and '
+                'report anything else to the parent in your final report.')
+    return (target, rel)
 
 
 def _record_written_file(ctx: ToolContext | None, rel: str) -> None:
@@ -2263,7 +2289,7 @@ async def remove_lines_tool(args: list[str],
         return (f'error: invalid line range {args[1]!r} (expected start..end, '
                 '1-based, inclusive)')
     start, end = rng
-    resolved = _resolve_write_target(root, path, 'remove-lines-from-file')
+    resolved = _resolve_write_target(root, path, 'remove-lines-from-file', ctx)
     if isinstance(resolved, str):
         return resolved
     target, rel = resolved
@@ -2301,7 +2327,7 @@ async def replace_lines_tool(args: list[str],
                 '1-based, inclusive)')
     start, end = rng
     content = _decode_content_args(args[2:])
-    resolved = _resolve_write_target(root, path, 'replace-lines-in-file')
+    resolved = _resolve_write_target(root, path, 'replace-lines-in-file', ctx)
     if isinstance(resolved, str):
         return resolved
     target, rel = resolved
@@ -2341,7 +2367,7 @@ async def append_file_tool(args: list[str],
         return 'error: append-file has no working tree.'
     path = args[0]
     content = _decode_content_args(args[1:])
-    resolved = _resolve_write_target(root, path, 'append-file')
+    resolved = _resolve_write_target(root, path, 'append-file', ctx)
     if isinstance(resolved, str):
         return resolved
     target, rel = resolved
@@ -2705,6 +2731,131 @@ async def review_request_tool(args: list[str], ctx: ToolContext | None = None) -
             + '\n\n' + format_todo_list(ctx))
 
 
+# The write-family commands (all take the target path as their first argument). A command in a
+# delegate batch that writes one of the batch's claimed files is refused at dispatch: the parent
+# and its delegates must not edit the same file concurrently.
+WRITE_TOOLS = {'write-file', 'edit-file', 'remove-lines-from-file',
+               'replace-lines-in-file', 'append-file'}
+
+# A delegated sub-implementor's round budget: a focused 1-3 file task typically needs 10-40 LLM
+# calls; 100 leaves headroom for a stubborn file set before the failure is reported to the parent.
+MAX_DELEGATE_ROUNDS = 100
+# Consecutive tool-failure budget for the sub-agent: a scoped 1-3 file task that fails the same
+# way five times in a row is stuck (wrong lines, wrong API, wrong file state) — report the
+# failure to the parent, which can re-split the task or do it itself. Stricter than the parent's
+# default (10) because the sub-agent has less context to adapt with.
+MAX_DELEGATE_CONSECUTIVE_FAILURES = 5
+
+
+def _delegate_claims(args: list[str], ctx: ToolContext) -> list[str] | str:
+    # Parse `delegate <path...> "task"` into working-tree-relative claim paths (the same `rel`
+    # form the write tools use for write_scope). The final argument is the task — a quoted
+    # string or a literal block — and every argument before it is a file path. Returns the
+    # claim list on success or an error string.
+    if len(args) < 2:
+        return ('error: delegate needs at least one file path and a quoted task, '
+                'e.g. $ delegate src/foo.py "add retry handling and a regression test"')
+    task = str(args[-1])
+    if not task.strip():
+        return 'error: delegate needs a non-empty task.'
+    # Unquoted words after the file paths are split into separate arguments, so a
+    # single-token final argument behind two or more earlier arguments is an unquoted task
+    # misparsed as paths.
+    if ' ' not in task and len(args) >= 3:
+        return ('error: the delegate task must be a single quoted string or a literal '
+                f'block; the final token `{task}` was read as a file path '
+                '(e.g. $ delegate src/a.py src/b.py "implement X and test it")')
+    root = ctx.workdir
+    if not root or not os.path.isdir(root):
+        return 'error: delegate has no working directory.'
+    claims: list[str] = []
+    for path in args[:-1]:
+        resolved = _resolve_write_target(root, path, 'delegate')
+        if isinstance(resolved, str):
+            return resolved
+        _, rel = resolved
+        if rel not in claims:
+            claims.append(rel)
+    return claims
+
+
+async def delegate_tool(args: list[str], ctx: ToolContext | None = None) -> str:
+    """`delegate <path> [path...] "task"` — spawn a delegated sub-implementor that works a
+    disjoint file set in parallel with the parent and any sibling delegates. The sub-agent is a
+    fresh nested tool loop (its own mapper and message history): it reads freely (working-tree
+    reads, read-only git, sandboxed computation) but its write tools are confined to its
+    claimed files (write_scope); it has no run tool (the parent integrates the changes and runs
+    validation), no network, no todo list, no review-request, no punt, and cannot delegate
+    further. It terminates with `$ submit` (completion_mode='submit') carrying its report, which
+    is returned here for the parent to integrate. Multiple `delegate` commands in one batch run
+    concurrently; their file sets must be disjoint (enforced by run_with_tools' dispatch
+    preflight)."""
+    if ctx is None:
+        return 'error: delegate needs an implementor context.'
+    claims = _delegate_claims(args, ctx)
+    if isinstance(claims, str):
+        return claims
+    task = str(args[-1])
+    from marsha.personas import (load_persona, personas_dir)
+    persona_path = os.path.join(personas_dir(), '_impl-editor.md')
+    _persona_name, body = load_persona(persona_path)
+    sub_ctx = ToolContext(
+        phase='delegate',
+        workdir=ctx.workdir,
+        backend=ctx.backend,
+        run_whitelist=None,
+        spec_text=ctx.spec_text,
+        repository_map=ctx.repository_map,
+        constraints=ctx.constraints,
+        model=ctx.model,
+        base_ref=ctx.base_ref,
+        no_network=ctx.no_network,
+        working_tree=True,
+        read_cache=ctx.read_cache,
+        write_scope=frozenset(claims),
+        completion_mode='submit',
+    )
+    spec_ctx = ''
+    if ctx.spec_text:
+        spec_ctx = (f'\n## Locked specification\n'
+                    f'{wrap_untrusted("spec", truncate(ctx.spec_text))}\n')
+    if ctx.repository_map:
+        spec_ctx += ('\n## Repository map\n'
+                     + wrap_untrusted('repository-map', truncate(ctx.repository_map)))
+    if ctx.constraints:
+        spec_ctx += ('\n## Repository constraints (context only)\n'
+                     + wrap_untrusted('constraints', truncate(ctx.constraints)))
+    files_block = '\n'.join(f'- `{c}`' for c in claims)
+    request = (
+        'You are a delegated implementor. The parent implementor split the work and gave you '
+        'this task on a disjoint file set; other delegates may be editing other files in the '
+        'same tree concurrently.\n\n'
+        f'## Your task\n{task}\n\n'
+        f'## Your file scope (the only files you may modify)\n{files_block}\n\n'
+        'Rules:\n'
+        '- Read anything you need (working-tree reads, the read-only git tool, sandboxed '
+        'calc), but modify only the files in your scope; writes elsewhere are refused.\n'
+        '- You cannot run the project validation command; the parent integrates your changes '
+        'and runs validation, so make your changes coherent and self-consistent.\n'
+        '- Keep the change scoped to your task; do not refactor unrelated code.\n\n'
+        f'{spec_ctx}'
+        'When your work is complete, end with `$ submit '
+        f'{LITERAL_BLOCK_OPEN}<report>{LITERAL_BLOCK_CLOSE}` where the report lists each file '
+        'you changed with a one-line description, plus any risks, assumptions, or follow-ups '
+        'the parent must check. Do not include file contents in the report.')
+    system = body + tool_instructions(sub_ctx)
+    mapper = get_mapper(system, n_results=1, model=sub_ctx.model,
+                        label=f'delegate:{os.path.basename(claims[0])}',
+                        reasoning_effort='medium')
+    try:
+        report = await run_with_tools(
+            mapper, request, sub_ctx, max_rounds=MAX_DELEGATE_ROUNDS,
+            max_consecutive_failures=MAX_DELEGATE_CONSECUTIVE_FAILURES)
+    except Exception as e:
+        return f'error: the delegate failed: {e}'
+    return (f'delegate completed for {", ".join(claims)}:\n{report}')
+
+
 async def punt_tool(args: list[str], ctx: ToolContext | None = None) -> str:
     """`punt <target> <reason>` — refresh repository exploration or conventions when a question
     arises during implementation. The locked spec remains the sole feature contract."""
@@ -2909,6 +3060,15 @@ def agnostic_tool_commands(ctx: ToolContext | None = None) -> dict[str, ToolComm
                             'refresh repository exploration or conventions when a question '
                             'arises during implementation',
                             lambda args, _c=ctx: punt_tool(args, _c)),
+        'delegate': ToolCommand(
+            'delegate', CATEGORY_DELEGATE,
+            '$ delegate <path> [path...] "task"',
+            'spawn a delegated sub-implementor on a disjoint file set; batch up to five '
+            'delegate commands in one turn to run them concurrently (their file sets must '
+            'be disjoint); the delegate reads freely, writes only its claimed files, cannot '
+            'run validation, and reports back — you integrate its changes and run validation '
+            'yourself',
+            lambda args, _c=ctx: delegate_tool(args, _c)),
     }
     if review_submission_enabled(ctx):
         commands['submit-review'] = ToolCommand(
@@ -4078,17 +4238,87 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             return completion
         finished_batch_bounces = 0
         empty_finish_bounces = 0
-        # Execute all batched commands and collect their results.
+        # Execute all batched commands and collect their results. `delegate` commands run
+        # concurrently (their sub-agents work disjoint file sets, verified below); every other
+        # command in the batch runs serially in batch order.
         protocol_bounces = 0
         names = ', '.join(c.name for c in pending_cmds)
         if debug:
             debug_print(f'[tools] round {round_ + 1}/{max_rounds}: {names}')
         log(f'tools round {round_ + 1}/{max_rounds}: {names}')
         review_submission_bounces = 0
+        preflight_errors: dict[int, str] = {}
+        delegate_idx = [i for i, pc in enumerate(pending_cmds)
+                        if pc.name == 'delegate' and pc.name in commands]
+        if delegate_idx:
+            # Dispatch invariants, checked before any sub-agent launches: claims within the
+            # batch must be disjoint; no other command in the batch may write a claimed file
+            # or run validation on a tree the delegates are still editing (the parent runs it
+            # after integrating the reports). A refused command gets an error result and does
+            # not execute.
+            claimed: dict[str, int] = {}
+            for i in delegate_idx:
+                claims = _delegate_claims(pending_cmds[i].args, ctx)
+                if isinstance(claims, str):
+                    preflight_errors[i] = claims
+                    continue
+                # Claims are all-or-nothing: a refused delegate must not leave a partial
+                # claim behind that starves a later, valid one.
+                conflict = next((rel for rel in claims if rel in claimed), None)
+                if conflict is not None:
+                    preflight_errors[i] = (
+                        f'error: {conflict} is already claimed by another delegate in this '
+                        'batch; file sets must be disjoint, so this delegate was not '
+                        'launched')
+                else:
+                    for rel in claims:
+                        claimed[rel] = i
+            for i, pc in enumerate(pending_cmds):
+                if i in preflight_errors or pc.name == 'delegate':
+                    continue
+                if pc.name == 'run':
+                    preflight_errors[i] = ('error: run is unavailable while delegates run '
+                                           'in this batch; issue it after the delegates '
+                                           'report so validation sees the integrated tree')
+                elif pc.name in WRITE_TOOLS and pc.args and ctx.workdir:
+                    resolved = _resolve_write_target(
+                        ctx.workdir, pc.args[0], pc.name)
+                    if not isinstance(resolved, str):
+                        _target, rel = resolved
+                        if rel in claimed:
+                            preflight_errors[i] = (
+                                f'error: {rel} is claimed by a delegate running in this '
+                                'batch; wait for its report and make this change after '
+                                'integrating')
+
+        async def _execute(pc: PendingCommand) -> str:
+            return await execute_command(commands, pc.name, pc.args, page=pc.page)
+
+        results_by_pc: dict[int, str] = {}
+        for i, pc in enumerate(pending_cmds):
+            if i in preflight_errors:
+                results_by_pc[i] = preflight_errors[i]
+                continue
+            if pc.name != 'delegate':
+                results_by_pc[i] = await _execute(pc)
+        if delegate_idx:
+            launch_idx = [i for i in delegate_idx if i not in preflight_errors]
+            if launch_idx:
+                tasks = [asyncio.ensure_future(_execute(pending_cmds[i]))
+                         for i in launch_idx]
+                try:
+                    done = await asyncio.gather(*tasks)
+                except BaseException:
+                    for t in tasks:
+                        t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+                for i, result in zip(launch_idx, done):
+                    results_by_pc[i] = result
         results: list[str] = []
-        for pc in pending_cmds:
+        for i, pc in enumerate(pending_cmds):
             label = pc.name if pc.name in commands else 'command'
-            result = await execute_command(commands, pc.name, pc.args, page=pc.page)
+            result = results_by_pc[i]
             if result.startswith('error:'):
                 consecutive_failures += 1
                 if (max_consecutive_failures is not None
