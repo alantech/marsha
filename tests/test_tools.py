@@ -426,7 +426,7 @@ def test_backend_layers_tools_on_the_agnostic_base() -> None:
     assert set(cmds) == AGNOSTIC | PY_REGISTRY | ENV | \
         {'git', 'notes', 'write-file', 'replace-lines-in-file',
          'remove-lines-from-file', 'append-file', 'run', 'todo',
-         'review-request', 'punt', 'delegate'}
+         'review-request', 'punt', 'fork'}
     assert {c.name for c in cmds.values() if c.category == tools.CATEGORY_WEB} \
         == {'web-search', 'view-web-page'}
     assert {c.name for c in cmds.values() if c.category == tools.CATEGORY_REGISTRY} == PY_REGISTRY
@@ -3892,20 +3892,21 @@ def test_claude_mapper_accepts_conversation() -> None:
                                          {'role': 'user', 'content': 'c'}]
 
 
-# --- delegation: parallel sub-implementors ----------------------------------------
+# --- fork and join: parallel copies of the implementor ---------------------------
 
 
-def _delegate_parent_ctx(tmp_path: Any) -> Any:
+def _fork_parent_ctx(tmp_path: Any) -> Any:
     # A minimal implementor context: a git working tree, spec text, and one completed
-    # todo item (the implementor's `$ finished` is todo-gated).
+    # todo item (the implementor's `$ finished` is todo-gated). Three files so a batch
+    # can hold MIN_FORKS disjoint forks.
     repo = tmp_path / 'repo'
     repo.mkdir()
     subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
     subprocess.run(['git', 'config', 'user.email', 't@t'], cwd=repo, check=True)
     subprocess.run(['git', 'config', 'user.name', 't'], cwd=repo, check=True)
-    (repo / 'a.py').write_text('A = 1\n')
-    (repo / 'c.py').write_text('C = 3\n')
-    subprocess.run(['git', 'add', 'a.py', 'c.py'], cwd=repo, check=True)
+    for name, text in (('a.py', 'A = 1\n'), ('b.py', 'B = 2\n'), ('c.py', 'C = 3\n')):
+        (repo / name).write_text(text)
+    subprocess.run(['git', 'add', 'a.py', 'b.py', 'c.py'], cwd=repo, check=True)
     subprocess.run(['git', 'commit', '-qm', 'init'], cwd=repo, check=True)
     ctx = tools.ToolContext(phase='implement', workdir=str(repo), base_ref='HEAD',
                             spec_text='The locked spec.')
@@ -3914,40 +3915,60 @@ def _delegate_parent_ctx(tmp_path: Any) -> Any:
     return ctx
 
 
-def test_delegate_phase_categories() -> None:
+def _fork_batch(n: int = 3) -> str:
+    # The n-fork batch the parent issues (disjoint claims on a.py / b.py / c.py).
+    tasks = {'a.py': 'task one', 'b.py': 'task two', 'c.py': 'task three'}
+    files = list(tasks)[:n]
+    return '\n'.join(f'$ fork {f} "{tasks[f]}"' for f in files)
+
+
+def _assert_strict_alternation(messages: list[dict[str, str]]) -> None:
+    # The point of the join: the shared history stays one well-formed conversation —
+    # never two messages of the same role back to back.
+    roles = [m['role'] for m in messages]
+    assert all(r1 != r2 for r1, r2 in zip(roles, roles[1:])), roles
+
+
+def test_fork_phase_categories() -> None:
     implement = tools.build_commands(tools.ToolContext(phase='implement'))
-    assert 'delegate' in implement
+    assert 'fork' in implement
     safe = tools.build_commands(tools.ToolContext(phase='implement-safe'))
-    assert 'delegate' not in safe and 'run' not in safe
-    sub = tools.build_commands(tools.ToolContext(phase='delegate',
+    assert 'fork' not in safe and 'run' not in safe
+    sub = tools.build_commands(tools.ToolContext(phase='fork',
                                                  completion_mode='submit'))
-    for present in ('submit', 'write-file', 'read-file', 'git', 'notes', 'calc'):
+    for present in ('submit', 'write-file', 'read-file', 'git', 'notes', 'calc', 'run'):
         assert present in sub, present
-    for absent in ('run', 'web-search', 'todo', 'review-request', 'punt', 'delegate'):
+    for absent in ('web-search', 'todo', 'review-request', 'punt', 'fork'):
         assert absent not in sub, absent
 
 
-def test_delegate_claims_parsing(tmp_path: Any) -> None:
-    ctx = _delegate_parent_ctx(tmp_path)
-    assert tools._delegate_claims(['a.py', 'fix the off-by-one'], ctx) == ['a.py']
-    assert tools._delegate_claims(['a.py', 'c.py', 'implement X and test it'], ctx) == \
+def test_fork_claims_parsing(tmp_path: Any) -> None:
+    ctx = _fork_parent_ctx(tmp_path)
+    assert tools._fork_claims(['a.py', 'fix the off-by-one'], ctx) == ['a.py']
+    assert tools._fork_claims(['a.py', 'c.py', 'implement X and test it'], ctx) == \
         ['a.py', 'c.py']
-    assert tools._delegate_claims(['a.py', 'a.py', 'task text'], ctx) == ['a.py']
-    out = tools._delegate_claims([], ctx)
+    assert tools._fork_claims(['a.py', 'a.py', 'task text'], ctx) == ['a.py']
+    out = tools._fork_claims([], ctx)
     assert isinstance(out, str) and out.startswith('error:')
-    out = tools._delegate_claims(['a.py'], ctx)
-    assert isinstance(out, str) and 'task' in out
-    # Unquoted multi-word tasks split into path-shaped tokens: refused, not misread.
-    out = tools._delegate_claims(['a.py', 'add', 'retry', 'logic'], ctx)
+    out = tools._fork_claims(['a.py'], ctx)
+    assert isinstance(out, str) and 'subtask' in out
+    # Unquoted multi-word subtasks split into path-shaped tokens: refused, not misread.
+    out = tools._fork_claims(['a.py', 'add', 'retry', 'logic'], ctx)
     assert isinstance(out, str) and 'quoted' in out
     # Escaping the working tree is refused.
-    out = tools._delegate_claims(['../outside.py', 'task text'], ctx)
+    out = tools._fork_claims(['../outside.py', 'task text'], ctx)
     assert isinstance(out, str) and 'outside the working tree' in out
 
 
-def test_delegate_spawn_contract(tmp_path: Any) -> None:
-    ctx = _delegate_parent_ctx(tmp_path)
+def test_fork_spawn_contract(tmp_path: Any) -> Any:
+    ctx = _fork_parent_ctx(tmp_path)
+    ctx.current_messages = [
+        {'role': 'user', 'content': 'REQ'},
+        {'role': 'assistant', 'content': '$ fork a.py "task one"'},
+    ]
+    ctx.current_fork_point = 2
     captured: dict[str, Any] = {}
+    systems: list[str] = []
 
     async def fake_run_with_tools(mapper: Any, request: str,
                                   tool_ctx: Any, **kwargs: Any) -> str:
@@ -3955,37 +3976,59 @@ def test_delegate_spawn_contract(tmp_path: Any) -> None:
         captured['ctx'] = tool_ctx
         captured['rounds'] = kwargs.get('max_rounds')
         captured['failures'] = kwargs.get('max_consecutive_failures')
+        captured['history'] = kwargs.get('history')
         return 'changed a.py: added retry handling'
 
-    with patch.object(tools, 'get_mapper', return_value=object()), \
+    def fake_get_mapper(system: Any, **kwargs: Any) -> Any:
+        systems.append(system)
+        return object()
+
+    with patch.object(tools, 'get_mapper', new=fake_get_mapper), \
             patch.object(tools, 'run_with_tools', new=fake_run_with_tools):
-        out = asyncio.run(tools.delegate_tool(
+        report, transcript = asyncio.run(tools.fork_tool(
             ['a.py', 'add retry handling and a regression test'], ctx))
-    assert out == 'delegate completed for a.py:\nchanged a.py: added retry handling'
+    assert report == 'a.py: changed a.py: added retry handling'
+    assert transcript == []
     sub = captured['ctx']
-    assert sub.phase == 'delegate'
+    assert sub.phase == 'fork'
     assert sub.write_scope == frozenset({'a.py'})
+    assert sub.run_scope == frozenset({'a.py'})
     assert sub.completion_mode == 'submit'
-    assert sub.run_whitelist is None and sub.no_network == ctx.no_network
+    assert sub.run_whitelist is ctx.run_whitelist
+    assert sub.no_network == ctx.no_network
     assert sub.read_cache is ctx.read_cache
     assert sub.spec_text == 'The locked spec.' and sub.base_ref == 'HEAD'
-    assert captured['rounds'] == tools.MAX_DELEGATE_ROUNDS
-    assert captured['failures'] == tools.MAX_DELEGATE_CONSECUTIVE_FAILURES
+    # No batch lock outside a fork batch: the fork's runs are unscoped-locked or not
+    # locked at all.
+    assert sub.run_lock is None
+    assert captured['rounds'] == tools.MAX_FORK_ROUNDS
+    assert captured['failures'] == tools.MAX_FORK_CONSECUTIVE_FAILURES
+    # The fork seeds from the parent's transcript at the fork point — as dict copies,
+    # so compaction inside the fork can never mutate the parent's messages.
+    history = captured['history']
+    assert history == ctx.current_messages
+    assert history is not ctx.current_messages
+    assert history[0] is not ctx.current_messages[0]
     request = captured['request']
     assert 'add retry handling and a regression test' in request
-    assert '- `a.py`' in request and 'Locked specification' in request
+    assert '- `a.py`' in request
+    assert 'You are a fork of the implementor' in request
     sub_cmds = tools.build_commands(sub)
-    assert 'submit' in sub_cmds and 'write-file' in sub_cmds
-    assert 'run' not in sub_cmds and 'delegate' not in sub_cmds
-    # The sub-agent's tool instructions carry its own terminal, not `$ finished`.
+    assert 'submit' in sub_cmds and 'write-file' in sub_cmds and 'run' in sub_cmds
+    assert 'fork' not in sub_cmds and 'todo' not in sub_cmds
+    # The fork IS the implementor: the same system prompt, with the submit terminal.
+    system = systems[0]
+    assert system.startswith('You implement the locked specification')
+    assert '$ submit' in system
+    # The fork's tool instructions carry its own terminal, not `$ finished`.
     assert '$ submit' in tools.tool_instructions(sub)
 
 
-def test_delegate_write_scope_enforced(tmp_path: Any) -> None:
+def test_fork_write_scope_enforced(tmp_path: Any) -> None:
     repo = tmp_path / 'repo'
     repo.mkdir()
     (repo / 'a.py').write_text('A = 1\n')
-    scoped = tools.ToolContext(phase='delegate', workdir=str(repo),
+    scoped = tools.ToolContext(phase='fork', workdir=str(repo),
                                write_scope=frozenset({'a.py'}),
                                completion_mode='submit')
     out = asyncio.run(tools.write_file_tool(['b.py', 'B = 2\n'], scoped))
@@ -3998,142 +4041,395 @@ def test_delegate_write_scope_enforced(tmp_path: Any) -> None:
         ['b.py', '1..1', 'B = 3\n'], scoped))
     assert out.startswith('error:') and 'delegated file scope' in out
     # An unrestricted context (write_scope None) is unaffected.
-    unscoped = tools.ToolContext(phase='delegate', workdir=str(repo))
+    unscoped = tools.ToolContext(phase='fork', workdir=str(repo))
     assert asyncio.run(
         tools.write_file_tool(['b.py', 'B = 2\n'], unscoped)).startswith('wrote')
 
 
-def test_delegate_batch_rejects_overlapping_claims_and_runs_in_parallel(tmp_path: Any) -> None:
-    ctx = _delegate_parent_ctx(tmp_path)
+def test_fork_batch_requires_min_forks_and_is_fork_only(tmp_path: Any) -> None:
+    ctx = _fork_parent_ctx(tmp_path)
     mapper = ScriptedMapper([
-        '$ delegate a.py "task one"\n'
-        '$ delegate a.py c.py "task two"\n'
-        '$ delegate c.py "task three"',
+        _fork_batch(2),
+        _fork_batch(3) + '\n$ run pytest -q',
+        DOC + '\n$ finished'])
+    state = {'launches': 0}
+
+    async def fake_fork_tool(args: Any, tool_ctx: Any) -> Any:
+        state['launches'] += 1
+        claims = tools._fork_claims(args, tool_ctx)
+        return f'report for {sorted(claims)}', []
+
+    with patch.object(tools, 'fork_tool', new=fake_fork_tool):
+        out = asyncio.run(tools.run_with_tools(mapper, 'REQ', ctx))
+    assert out == DOC
+    # Round one: two forks is below MIN_FORKS — both refused, nothing launches
+    # (their results carry the refusal, not a fork report).
+    first = mapper.calls[1][-1]['content']
+    assert f'fork needs at least {tools.MIN_FORKS} independent subtasks' in first
+    assert 'do it yourself' in first
+    assert 'report for' not in first
+    # Round two: three forks plus a run — the run is refused (a fork batch is fork-
+    # only) and the three forks launch.
+    second = mapper.calls[2][-1]['content']
+    assert 'a fork batch contains only fork commands' in second
+    assert state['launches'] == 3
+    assert "report for ['a.py']" in second
+    assert '[tool:fork]' in second
+
+
+def test_fork_batch_claim_conflicts_refuse_whole_batch(tmp_path: Any) -> None:
+    # a; a+c; c — the conflict leaves two valid forks, below MIN_FORKS, so the whole
+    # batch is refused: a partial fork batch is not a fork batch.
+    ctx = _fork_parent_ctx(tmp_path)
+    mapper = ScriptedMapper([
+        '$ fork a.py "task one"\n'
+        '$ fork a.py c.py "task two"\n'
+        '$ fork c.py "task three"',
+        DOC + '\n$ finished'])
+    state = {'launches': 0}
+
+    async def fake_fork_tool(args: Any, tool_ctx: Any) -> Any:
+        state['launches'] += 1
+        return 'report', []
+
+    with patch.object(tools, 'fork_tool', new=fake_fork_tool):
+        out = asyncio.run(tools.run_with_tools(mapper, 'REQ', ctx))
+    assert out == DOC
+    assert state['launches'] == 0
+    followup = mapper.calls[1][-1]['content']
+    assert 'a.py is already claimed by another fork' in followup
+    assert 'only 2 valid fork(s) remain after claim conflicts' in followup
+
+
+def test_fork_batch_runs_in_parallel_and_joins_in_order(tmp_path: Any) -> None:
+    ctx = _fork_parent_ctx(tmp_path)
+    mapper = ScriptedMapper([
+        _fork_batch(3),
         DOC + '\n$ finished'])
     state = {'active': 0, 'max_active': 0, 'launches': 0}
 
-    async def fake_run_with_tools(mapper: Any, request: str,
-                                  tool_ctx: Any, **kwargs: Any) -> str:
+    async def fake_fork_tool(args: Any, tool_ctx: Any) -> Any:
         state['active'] += 1
         state['max_active'] = max(state['max_active'], state['active'])
         state['launches'] += 1
         await asyncio.sleep(0.02)
         state['active'] -= 1
-        return f'report for {sorted(tool_ctx.write_scope)}'
+        claims = tools._fork_claims(args, tool_ctx)
+        first = sorted(claims)[0]
+        transcript = [{'role': 'user', 'content': 'fork instruction'},
+                      {'role': 'assistant', 'content': f'fork work on {first}'}]
+        return f'report for {first}', transcript
 
-    real_run_with_tools = tools.run_with_tools
-    with patch.object(tools, 'get_mapper', return_value=object()), \
-            patch.object(tools, 'run_with_tools', new=fake_run_with_tools):
-        out = asyncio.run(real_run_with_tools(mapper, 'REQ', ctx))
+    with patch.object(tools, 'fork_tool', new=fake_fork_tool):
+        out = asyncio.run(tools.run_with_tools(mapper, 'REQ', ctx))
     assert out == DOC
-    # The overlapping delegate (a.py + c.py) was refused; the other two launched.
-    assert state['launches'] == 2
-    # ...concurrently: both were in flight at once.
-    assert state['max_active'] == 2
-    followup = mapper.calls[1][-1]['content']
-    assert 'already claimed by another delegate' in followup
-    assert 'report for [\'a.py\']' in followup
-    assert 'report for [\'c.py\']' in followup
-    assert '[tool:delegate]' in followup
+    assert state['launches'] == 3
+    # All three forks were in flight at once.
+    assert state['max_active'] == 3
+    # The join: the parent's next request is the fork commands (assistant), then each
+    # fork's transcript in issue order, then the batch results — one continuous
+    # conversation with strict role alternation.
+    followup_messages = mapper.calls[1]
+    _assert_strict_alternation(followup_messages)
+    assert [m['role'] for m in followup_messages] == [
+        'user', 'assistant',
+        'user', 'assistant',
+        'user', 'assistant',
+        'user', 'assistant',
+        'user']
+    contents = [m['content'] for m in followup_messages]
+    assert 'fork work on a.py' in contents[3]
+    assert 'fork work on b.py' in contents[5]
+    assert 'fork work on c.py' in contents[7]
+    results = contents[-1]
+    for file_ in ('a.py', 'b.py', 'c.py'):
+        assert f'report for {file_}' in results
+    assert 'The fork transcripts above are now part of this shared history' in results
 
 
-def test_delegate_batch_blocks_run_and_claimed_writes(tmp_path: Any) -> None:
-    ctx = _delegate_parent_ctx(tmp_path)
-    before = (ctx.workdir and open(os.path.join(ctx.workdir, 'a.py')).read())
-    mapper = ScriptedMapper([
-        '$ delegate a.py "task one"\n'
-        '$ run pytest -q\n'
-        '$ write-file a.py "A = 99"',
-        DOC + '\n$ finished'])
-
-    async def fake_run_with_tools(mapper: Any, request: str,
-                                  tool_ctx: Any, **kwargs: Any) -> str:
-        return 'report'
-
-    real_run_with_tools = tools.run_with_tools
-    with patch.object(tools, 'get_mapper', return_value=object()), \
-            patch.object(tools, 'run_with_tools', new=fake_run_with_tools):
-        out = asyncio.run(real_run_with_tools(mapper, 'REQ', ctx))
-    assert out == DOC
-    followup = mapper.calls[1][-1]['content']
-    assert 'run is unavailable while delegates run' in followup
-    assert 'is claimed by a delegate running in this batch' in followup
-    # The refused write did not touch the claimed file.
-    with open(os.path.join(ctx.workdir, 'a.py')) as f:
-        assert f.read() == before
-    assert 'report' in followup
+def test_fork_join_truncates_non_write_results() -> None:
+    long_read = 'x' * (tools.FORK_JOIN_RESULT_LIMIT + 1500)
+    messages = [
+        {'role': 'user', 'content': 'fork instruction text'},
+        {'role': 'assistant', 'content': 'fork reasoning'},
+        {'role': 'user', 'content': (
+            f'[tool:read-file]\n{long_read}\n[/tool:read-file]\n\n'
+            f'[tool:write-file]\nwrote a.py\n[/tool:write-file]')},
+    ]
+    joined = tools._join_transcript(messages)
+    assert [m['role'] for m in joined] == ['user', 'assistant', 'user']
+    # The instruction (no tool blocks) and the assistant message pass through verbatim.
+    assert joined[0]['content'] == 'fork instruction text'
+    assert joined[1]['content'] == 'fork reasoning'
+    # The write result is verbatim; the read result is cut to the join limit.
+    out = joined[2]['content']
+    assert 'wrote a.py' in out
+    assert 'x' * tools.FORK_JOIN_RESULT_LIMIT in out
+    assert 'x' * (tools.FORK_JOIN_RESULT_LIMIT + 1) not in out
+    assert 'chars truncated in the join' in out
 
 
-def test_delegate_subagent_uses_submit_terminal_and_reports_back(tmp_path: Any) -> None:
-    # The nested loop is the REAL one: the sub-agent's commandless response is bounced
-    # (submit mode) and its `$ submit` payload is what the parent receives.
-    ctx = _delegate_parent_ctx(tmp_path)
+def test_run_is_scoped_classification() -> None:
+    root = '/repo'
+    scope = frozenset({'a.py'})
+    scoped = [
+        ['pytest', 'a.py'],
+        ['pytest', 'a.py::test_x'],
+        ['python', '-m', 'pytest', 'a.py'],
+        ['py_compile', 'a.py'],
+        ['compileall', 'a.py'],
+    ]
+    for argv in scoped:
+        assert tools._run_is_scoped(argv, scope, root), argv
+    unscoped = [
+        ['pytest'],                     # the whole suite
+        ['pytest', '-q'],               # the whole suite, flags only
+        ['python', '-m', 'pytest'],     # the whole suite, module form
+        ['pytest', '-k', 'test_foo'],   # a bare word is not a claimed file
+        ['pytest', 'a.py', 'b.py'],     # a target outside the fork's claims
+        ['pytest', 'b.py'],
+        ['pytest', 'tests'],            # a bare directory word
+        ['pytest', 'sub/a.py'],         # not this fork's claim
+        ['mypy', 'a.py'],               # an unknown shape takes the lock
+        ['make', 'test'],
+    ]
+    for argv in unscoped:
+        assert not tools._run_is_scoped(argv, scope, root), argv
+
+
+def test_fork_run_lock_scoped_parallel_unscoped_locked(tmp_path: Any) -> None:
+    # A fork's command whose targets are all its own claimed files runs in parallel
+    # with the sibling forks (no lock); anything broader serializes on the batch's
+    # shared lock.
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    lock = asyncio.Lock()
+    ctx = tools.ToolContext(phase='fork', workdir=str(repo),
+                            run_whitelist=[tools.RunRule(('pytest',), 'pytest [args]')],
+                            run_lock=lock, run_scope=frozenset({'a.py'}))
+    seen: dict[tuple[str, ...], bool] = {}
+
+    async def fake_spawn(args: list[str], root: str) -> str:
+        seen[tuple(args)] = lock.locked()
+        return '[exit 0]'
+
+    async def scenario() -> None:
+        with patch.object(tools, '_run_spawn', new=fake_spawn):
+            await asyncio.gather(
+                tools.run_tool(['pytest', 'a.py'], ctx),
+                tools.run_tool(['pytest', '-q'], ctx),
+                tools.run_tool(['pytest', 'a.py::test_x'], ctx))
+
+    asyncio.run(scenario())
+    assert seen[('pytest', 'a.py')] is False
+    assert seen[('pytest', 'a.py::test_x')] is False
+    assert seen[('pytest', '-q')] is True
+
+
+def test_fork_run_lock_serializes_unscoped_runs(tmp_path: Any) -> None:
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    lock = asyncio.Lock()
+    ctx = tools.ToolContext(phase='fork', workdir=str(repo),
+                            run_whitelist=[tools.RunRule(('pytest',), 'pytest [args]')],
+                            run_lock=lock, run_scope=frozenset({'a.py'}))
+    active = 0
+    max_active = 0
+
+    async def fake_spawn(args: list[str], root: str) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.02)
+        active -= 1
+        return '[exit 0]'
+
+    async def scenario() -> None:
+        with patch.object(tools, '_run_spawn', new=fake_spawn):
+            await asyncio.gather(
+                tools.run_tool(['pytest', '-q'], ctx),
+                tools.run_tool(['pytest', 'tests/test_other.py'], ctx))
+
+    asyncio.run(scenario())
+    # Two unscoped runs never overlap: the batch lock serializes them.
+    assert max_active == 1
+
+
+def _fork_mappers(subs: dict[str, Any]) -> Any:
+    # A get_mapper fake that hands each fork its own scripted mapper, by label.
+    def fake_get_mapper(system: Any, **kwargs: Any) -> Any:
+        label = kwargs.get('label') or ''
+        for name, sub in subs.items():
+            if label == f'fork:{name}':
+                return sub
+        raise AssertionError(f'unexpected mapper label: {label}')
+    return fake_get_mapper
+
+
+def test_fork_seeds_from_parent_transcript(tmp_path: Any) -> None:
+    # The fork starts from the parent's full transcript at the fork point: the seeded
+    # conversation is the parent's history (the request, then the fork commands) plus
+    # the fork's own subtask instruction — in strict role alternation.
+    ctx = _fork_parent_ctx(tmp_path)
     parent = ScriptedMapper([
-        '$ delegate a.py "task one"',
+        _fork_batch(3),
         DOC + '\n$ finished'])
-    sub = ScriptedMapper([
-        'I am working on a.py and have no command yet.',
-        f'$ submit {tools.LITERAL_BLOCK_OPEN}\nchanged a.py: added retry\n'
-        f'{tools.LITERAL_BLOCK_CLOSE}'])
+    subs = {name: ScriptedMapper([
+        f'$ submit {tools.LITERAL_BLOCK_OPEN}ok {name}{tools.LITERAL_BLOCK_CLOSE}'])
+        for name in ('a.py', 'b.py', 'c.py')}
+
+    with patch.object(tools, 'get_mapper', new=_fork_mappers(subs)):
+        out = asyncio.run(tools.run_with_tools(parent, 'REQ', ctx))
+    assert out == DOC
+    for name, sub in subs.items():
+        seeded = sub.calls[0]
+        _assert_strict_alternation(seeded)
+        assert seeded[0] == {'role': 'user', 'content': 'REQ'}
+        assert seeded[1]['role'] == 'assistant'
+        assert '$ fork a.py "task one"' in seeded[1]['content']
+        instruction = seeded[2]
+        assert instruction['role'] == 'user'
+        assert 'You are a fork of the implementor' in instruction['content']
+        assert f'- `{name}`' in instruction['content']
+        # The fork knows its siblings: the batch's subtasks and claimed files.
+        assert 'The forks in this batch' in instruction['content']
+        for other in ('a.py', 'b.py', 'c.py'):
+            assert f'`{other}`' in instruction['content']
+
+
+def test_fork_inherits_implementor_system_and_whitelist(tmp_path: Any) -> None:
+    ctx = _fork_parent_ctx(tmp_path)
+    ctx.run_whitelist = [tools.RunRule(('pytest',), 'pytest [args]')]
+    ctx.repository_map = 'a.py: main module'
+    ctx.constraints = 'Keep the diff small.'
+    parent = ScriptedMapper([
+        _fork_batch(3),
+        DOC + '\n$ finished'])
+    subs = {name: ScriptedMapper([
+        f'$ submit {tools.LITERAL_BLOCK_OPEN}ok{tools.LITERAL_BLOCK_CLOSE}'])
+        for name in ('a.py', 'b.py', 'c.py')}
     systems: list[str] = []
 
     def fake_get_mapper(system: Any, **kwargs: Any) -> Any:
         systems.append(system)
-        return sub
+        return _fork_mappers(subs)(system, **kwargs)
 
     with patch.object(tools, 'get_mapper', new=fake_get_mapper):
         out = asyncio.run(tools.run_with_tools(parent, 'REQ', ctx))
     assert out == DOC
-    assert len(sub.calls) == 2
-    sub_request = sub.calls[0][0]['content']
-    assert 'Your file scope' in sub_request and '- `a.py`' in sub_request
-    assert 'task one' in sub_request
-    assert '$ submit' in systems[0]
-    followup = parent.calls[1][-1]['content']
-    assert 'delegate completed for a.py:' in followup
-    assert 'changed a.py: added retry' in followup
+    assert len(systems) == 3
+    for system in systems:
+        # A fork IS the implementor: the same system prompt, with the fork's own tool
+        # instructions (the submit terminal) and the parent's orientation.
+        assert system.startswith('You implement the locked specification')
+        assert '$ submit' in system
+        assert 'pytest [args]' in system
+        assert 'a.py: main module' in system
+        assert 'Keep the diff small.' in system
 
 
-def test_delegate_subagent_writes_claimed_files_in_real_loop(tmp_path: Any) -> None:
-    # The full path with the REAL nested tool loop: the sub-agent's out-of-scope write is
-    # refused by the scope gate, its in-scope write lands in the shared working tree, and its
-    # report reaches the parent.
-    ctx = _delegate_parent_ctx(tmp_path)
+def test_fork_uses_submit_terminal_and_reports_back(tmp_path: Any) -> None:
+    # The nested loop is the REAL one: a fork's commandless response is bounced (submit
+    # mode) and its `$ submit` payload is what the parent receives, prefixed with the
+    # fork's claims.
+    ctx = _fork_parent_ctx(tmp_path)
     parent = ScriptedMapper([
-        '$ delegate a.py "task one"',
+        _fork_batch(3),
         DOC + '\n$ finished'])
-    sub = ScriptedMapper([
-        '$ write-file c.py "C = 9"',
-        ('$ write-file a.py '
-         f'{tools.LITERAL_BLOCK_OPEN}A = 2\n{tools.LITERAL_BLOCK_CLOSE}'),
-        f'$ submit {tools.LITERAL_BLOCK_OPEN}\nchanged a.py\n{tools.LITERAL_BLOCK_CLOSE}'])
+    subs = {
+        'a.py': ScriptedMapper([
+            'I am working on a.py and have no command yet.',
+            f'$ submit {tools.LITERAL_BLOCK_OPEN}changed a.py: added retry\n'
+            f'{tools.LITERAL_BLOCK_CLOSE}']),
+        'b.py': ScriptedMapper([
+            f'$ submit {tools.LITERAL_BLOCK_OPEN}changed b.py\n'
+            f'{tools.LITERAL_BLOCK_CLOSE}']),
+        'c.py': ScriptedMapper([
+            f'$ submit {tools.LITERAL_BLOCK_OPEN}changed c.py\n'
+            f'{tools.LITERAL_BLOCK_CLOSE}']),
+    }
 
-    with patch.object(tools, 'get_mapper', return_value=sub):
+    with patch.object(tools, 'get_mapper', new=_fork_mappers(subs)):
         out = asyncio.run(tools.run_with_tools(parent, 'REQ', ctx))
     assert out == DOC
-    assert len(sub.calls) == 3
-    # The refused write never touched the sibling file; the in-scope write landed.
-    assert open(os.path.join(ctx.workdir, 'c.py')).read() == 'C = 3\n'
+    assert len(subs['a.py'].calls) == 2
+    followup = parent.calls[1][-1]['content']
+    assert 'a.py: changed a.py: added retry' in followup
+    assert 'b.py: changed b.py' in followup
+    assert 'c.py: changed c.py' in followup
+
+
+def test_fork_writes_claimed_files_in_real_loop(tmp_path: Any) -> None:
+    # The full path with the REAL nested tool loops: each fork's out-of-scope write is
+    # refused by the scope gate, its in-scope write lands in the shared working tree,
+    # and the transcripts join back in issue order with the writes verbatim.
+    ctx = _fork_parent_ctx(tmp_path)
+    parent = ScriptedMapper([
+        _fork_batch(3),
+        DOC + '\n$ finished'])
+    subs = {
+        'a.py': ScriptedMapper([
+            '$ write-file b.py "B = 9"',
+            ('$ write-file a.py '
+             f'{tools.LITERAL_BLOCK_OPEN}A = 2\n{tools.LITERAL_BLOCK_CLOSE}'),
+            f'$ submit {tools.LITERAL_BLOCK_OPEN}\nchanged a.py\n'
+            f'{tools.LITERAL_BLOCK_CLOSE}']),
+        'b.py': ScriptedMapper([
+            ('$ write-file b.py '
+             f'{tools.LITERAL_BLOCK_OPEN}B = 5\n{tools.LITERAL_BLOCK_CLOSE}'),
+            f'$ submit {tools.LITERAL_BLOCK_OPEN}\nchanged b.py\n'
+            f'{tools.LITERAL_BLOCK_CLOSE}']),
+        'c.py': ScriptedMapper([
+            ('$ write-file c.py '
+             f'{tools.LITERAL_BLOCK_OPEN}C = 7\n{tools.LITERAL_BLOCK_CLOSE}'),
+            f'$ submit {tools.LITERAL_BLOCK_OPEN}\nchanged c.py\n'
+            f'{tools.LITERAL_BLOCK_CLOSE}']),
+    }
+
+    with patch.object(tools, 'get_mapper', new=_fork_mappers(subs)):
+        out = asyncio.run(tools.run_with_tools(parent, 'REQ', ctx))
+    assert out == DOC
+    # Each fork's in-scope write landed; the cross-fork write never touched b.py.
     assert open(os.path.join(ctx.workdir, 'a.py')).read() == 'A = 2\n'
-    # The sub-agent saw the scope refusal in its own tool result.
-    refused = sub.calls[1][-1]['content']
+    assert open(os.path.join(ctx.workdir, 'b.py')).read() == 'B = 5\n'
+    assert open(os.path.join(ctx.workdir, 'c.py')).read() == 'C = 7\n'
+    # Fork a saw the scope refusal in its own tool result.
+    refused = subs['a.py'].calls[1][-1]['content']
     assert 'delegated file scope' in refused
-    followup = parent.calls[1][-1]['content']
-    assert 'delegate completed for a.py:' in followup
-    assert 'changed a.py' in followup
+    # The writes are verbatim in the parent's joined history.
+    followup_messages = parent.calls[1]
+    _assert_strict_alternation(followup_messages)
+    joined = '\n'.join(m['content'] for m in followup_messages)
+    assert 'chars to a.py' in joined
 
 
-def test_delegate_failure_returns_error_to_parent(tmp_path: Any) -> None:
-    # A sub-agent that never reaches its terminal exhausts its protocol budget; the
-    # delegate reports the failure as an error to the parent instead of killing the run.
-    ctx = _delegate_parent_ctx(tmp_path)
+def test_fork_failure_joins_partial_transcript(tmp_path: Any) -> None:
+    # A fork that never reaches `$ submit` exhausts its protocol budget; the failure
+    # reports to the parent as an error, and the fork's partial transcript (with a
+    # closing note) is still joined back so the parent sees what landed in the tree.
+    ctx = _fork_parent_ctx(tmp_path)
     parent = ScriptedMapper([
-        '$ delegate a.py "task one"',
+        _fork_batch(3),
         DOC + '\n$ finished'])
-    sub = ScriptedMapper(['stuck in a loop'] * (tools.MAX_PROTOCOL_BOUNCES + 1))
+    subs = {
+        'a.py': ScriptedMapper(
+            ['stuck in a loop'] * (tools.MAX_PROTOCOL_BOUNCES + 1)),
+        'b.py': ScriptedMapper([
+            f'$ submit {tools.LITERAL_BLOCK_OPEN}ok b{tools.LITERAL_BLOCK_CLOSE}']),
+        'c.py': ScriptedMapper([
+            f'$ submit {tools.LITERAL_BLOCK_OPEN}ok c{tools.LITERAL_BLOCK_CLOSE}']),
+    }
 
-    with patch.object(tools, 'get_mapper', return_value=sub):
+    with patch.object(tools, 'get_mapper', new=_fork_mappers(subs)):
         out = asyncio.run(tools.run_with_tools(parent, 'REQ', ctx))
     assert out == DOC
-    followup = parent.calls[1][-1]['content']
-    assert 'the delegate failed' in followup
+    followup_messages = parent.calls[1]
+    _assert_strict_alternation(followup_messages)
+    results = parent.calls[1][-1]['content']
+    assert 'error: fork failed for a.py:' in results
+    assert 'b.py: ok b' in results
+    assert 'c.py: ok c' in results
+    # The failed fork's partial work and its stop note are in the shared history.
+    joined = '\n'.join(m['content'] for m in followup_messages)
+    assert 'stuck in a loop' in joined
+    assert 'stopped before submitting' in joined

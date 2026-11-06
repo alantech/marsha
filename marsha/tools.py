@@ -220,11 +220,11 @@ CATEGORY_REVIEW_SUBMISSION = 'review-submission'
 # stage's final result (JSON, findings, verdicts, repository context) in a literal block.
 CATEGORY_SUBMIT = 'submit'
 CATEGORY_PUNT = 'punt'
-# The implementor's delegation tool: spawn a sub-implementor that works a disjoint file set in
-# parallel (its own nested tool loop, write tools scoped to its claimed files, no run tool).
-# Implement phase only — safe mode keeps the model surface minimal, and a delegate cannot
-# delegate again (the sub-agent's phase has no delegate category).
-CATEGORY_DELEGATE = 'delegate'
+# The implementor's fork tool: fork the implementor into a concurrent copy of itself that
+# starts from its full transcript and works one independent subtask on a disjoint file set.
+# Implement phase only — safe mode keeps the model surface minimal, and a fork cannot fork
+# again (the fork's phase has no fork category).
+CATEGORY_FORK = 'fork'
 
 _BASE_CATEGORIES = {CATEGORY_REGISTRY, CATEGORY_WEB,
                     CATEGORY_COMPUTATION, CATEGORY_READ}
@@ -245,26 +245,32 @@ PHASE_CATEGORIES = {
     'implement': _BASE_CATEGORIES | {CATEGORY_GIT, CATEGORY_NOTES,
                                      CATEGORY_WRITE, CATEGORY_RUN, CATEGORY_TODO,
                                      CATEGORY_REVIEW_REQUEST, CATEGORY_PUNT,
-                                     CATEGORY_DELEGATE},
+                                     CATEGORY_FORK},
     # Safe mode drops network categories, installed-env introspection, and the run tool. The
     # harness alone runs validation after explicit user approval; letting the model execute tests
-    # it wrote would bypass that approval and could access the network. Delegation is dropped
-    # too: safe mode keeps the model surface minimal.
+    # it wrote would bypass that approval and could access the network. Forking is dropped too:
+    # safe mode keeps the model surface minimal.
     'implement-safe': {CATEGORY_COMPUTATION, CATEGORY_READ, CATEGORY_GIT,
                        CATEGORY_NOTES, CATEGORY_WRITE, CATEGORY_TODO},
-    # A delegated sub-implementor (spawned by the implement phase's `delegate` tool): read,
-    # read-only git, notes, sandboxed computation, and writes restricted to its claimed files
-    # (write_scope). No run tool — the parent integrates the results and runs validation — no
-    # network, no todo list, no review-request, no punt, and no delegate (no recursion).
-    # Terminates with `$ submit` (completion_mode='submit').
-    'delegate': {CATEGORY_COMPUTATION, CATEGORY_READ, CATEGORY_GIT,
-                 CATEGORY_NOTES, CATEGORY_WRITE},
+    # A fork of the implementor (spawned by the implement phase's `fork` tool): a concurrent
+    # copy of the implementor that starts from its full transcript and works one subtask. It
+    # reads freely, does read-only git, notes, sandboxed computation, and writes restricted to
+    # its claimed files (write_scope). It may run validation: a command scoped to its own files
+    # runs in parallel with the sibling forks, while any broader command serializes on the
+    # batch's shared lock (run_lock). No network, no todo list, no review-request, no punt, and
+    # no fork (no recursion). Terminates with `$ submit` (completion_mode='submit').
+    'fork': {CATEGORY_COMPUTATION, CATEGORY_READ, CATEGORY_GIT,
+             CATEGORY_NOTES, CATEGORY_WRITE, CATEGORY_RUN},
 }
 
 # A fake-terminal handler: takes the parsed args (and, for paginating commands, a `page=`
 # keyword) and returns the output text. Declared as an open callable so the per-tool lambdas
 # (which bind the ToolContext as a default) all fit one type.
-ToolHandler = Callable[..., Coroutine[Any, Any, str]]
+# A command's output: plain text for every command except `fork`, whose handler returns
+# (report, transcript) so the dispatch can join the fork's conversation back into the
+# shared history in issue order.
+CommandResult = str | tuple[str, list[dict[str, str]]]
+ToolHandler = Callable[..., Coroutine[Any, Any, CommandResult]]
 
 
 # The target backend is duck-typed here (not imported) to avoid a tools<->backends cycle:
@@ -391,11 +397,31 @@ class ToolContext:
     # findings, verdicts, or repository context), validated by the caller. Explicit per call
     # site: several such stages also use phase='review'.
     completion_mode: CompletionMode = 'finished'
-    # Write scope for delegated sub-implementors: the set of working-tree-relative paths the
-    # context may modify. None (the default) means unrestricted — every non-delegate context.
-    # The write-family tools refuse any target outside the set, which is what keeps
-    # concurrently running delegates from clobbering each other's files.
+    # Write scope for a fork of the implementor: the set of working-tree-relative paths the
+    # context may modify. None (the default) means unrestricted — every non-fork context. The
+    # write-family tools refuse any target outside the set, which is what keeps concurrently
+    # running forks from clobbering each other's files.
     write_scope: frozenset[str] | None = None
+    # Fork-and-join plumbing. The parent's live message list, set by run_with_tools before it
+    # dispatches a fork batch: a fork seeds its own conversation with the parent's transcript up
+    # to the fork point (current_fork_point), so it starts as a copy of the implementor rather
+    # than a fresh agent with a briefing.
+    current_messages: list[dict[str, str]] | None = None
+    current_fork_point: int = 0
+    # The batch's shared run lock, set by run_with_tools for a valid fork batch: every fork's
+    # unscoped `run` command serializes on it so a full-suite run never overlaps a sibling
+    # fork's in-flight edits. None outside a fork batch.
+    fork_batch_lock: asyncio.Lock | None = None
+    # Set on a fork's sub-context: the batch lock its unscoped `run` commands take.
+    run_lock: asyncio.Lock | None = None
+    # Set on a fork's sub-context: the fork's claimed files. A `run` whose targets are all
+    # inside this set is "scoped" and runs in parallel with the sibling forks instead of
+    # taking the lock.
+    run_scope: frozenset[str] | None = None
+    # The sibling list for the current fork batch (set by the dispatch preflight): the
+    # subtasks and claimed files of every fork in the batch, in issue order. Each fork's seed
+    # instruction carries it so a fork knows what its siblings are working on.
+    fork_siblings: str = ''
 
 
 @dataclasses.dataclass
@@ -2247,7 +2273,7 @@ def _resolve_write_target(root: str, path: str, tool: str,
                           ctx: ToolContext | None = None) -> tuple[str, str] | str:
     # Shared path resolution + boundary checks for the write-family tools.
     # Returns (target, rel) on success or an error string. A context with a write_scope
-    # (a delegated sub-implementor) is additionally confined to its claimed files.
+    # (a fork of the implementor) is additionally confined to its claimed files.
     target = os.path.normpath(os.path.join(root, path))
     if target != root and not target.startswith(root + os.sep):
         return f'error: {tool} cannot write outside the working tree: {path}'
@@ -2431,6 +2457,19 @@ async def run_tool(args: list[str], ctx: ToolContext | None = None) -> str:
     root = _workdir_root(ctx)
     if root is None:
         return 'error: run has no working tree to run in.'
+    # Fork-run policy: a fork's command whose targets are all its own claimed files runs in
+    # parallel with the sibling forks; anything broader (the full suite, typecheck, a make
+    # target) serializes on the batch's shared lock so it never overlaps a sibling's in-flight
+    # edits. Outside a fork batch (no lock) commands run as they always have.
+    scoped = (ctx is not None and ctx.run_scope is not None
+              and _run_is_scoped(args, ctx.run_scope, root))
+    if ctx is not None and ctx.run_lock is not None and not scoped:
+        async with ctx.run_lock:
+            return await _run_spawn(args, root)
+    return await _run_spawn(args, root)
+
+
+async def _run_spawn(args: list[str], root: str) -> str:
     try:
         proc = await asyncio.create_subprocess_exec(
             *args, cwd=root, stdin=subprocess.DEVNULL,
@@ -2447,6 +2486,34 @@ async def run_tool(args: list[str], ctx: ToolContext | None = None) -> str:
         omitted = len(body) - RUN_RESULT_CHAR_LIMIT
         body = body[:half] + f'\n…[{omitted} chars omitted]…\n' + body[-half:]
     return f'[exit {code}]\n{body}' if body else f'[exit {code}]'
+
+
+def _run_is_scoped(argv: list[str], scope: frozenset[str], root: str) -> bool:
+    """Whether a whitelisted command's targets are all inside the fork's claimed files, so it
+    may run concurrently with the sibling forks without the shared lock. Fail-safe: any shape
+    that is not provably scoped (a whole-suite pytest, a make target, mypy, ...) takes the
+    lock."""
+    base = list(argv)
+    if (base and os.path.basename(base[0]) in ('python', 'python3')
+            and len(base) >= 3 and base[1] == '-m'):
+        base = [base[2]] + base[3:]
+    tool = os.path.basename(base[0]) if base else ''
+    if tool in ('pytest', 'py_compile', 'compileall'):
+        targets = [t for t in base[1:] if not t.startswith('-')]
+        return bool(targets) and all(
+            _run_target_in_scope(t, scope, root) for t in targets)
+    return False
+
+
+def _run_target_in_scope(token: str, scope: frozenset[str], root: str) -> bool:
+    """A pytest node id (`path::test`) targets `path`; a bare word (e.g. a `-k` expression)
+    or anything that does not resolve to one of the fork's claimed files is not provably in
+    scope, so the command takes the lock."""
+    path = token.split('::', 1)[0]
+    if not path or (os.sep not in path and not path.endswith('.py')):
+        return False
+    rel = os.path.relpath(os.path.normpath(os.path.join(root, path)), root)
+    return rel in scope
 
 
 # --- focused implementor context tools ------------------------------------------
@@ -2731,46 +2798,53 @@ async def review_request_tool(args: list[str], ctx: ToolContext | None = None) -
             + '\n\n' + format_todo_list(ctx))
 
 
-# The write-family commands (all take the target path as their first argument). A command in a
-# delegate batch that writes one of the batch's claimed files is refused at dispatch: the parent
-# and its delegates must not edit the same file concurrently.
+# The write-family commands (all take the target path as their first argument). A fork batch's
+# claims must be disjoint, and a fork's own writes are confined to its claims (write_scope):
+# concurrent forks must not edit the same file.
 WRITE_TOOLS = {'write-file', 'edit-file', 'remove-lines-from-file',
                'replace-lines-in-file', 'append-file'}
 
-# A delegated sub-implementor's round budget: a focused 1-3 file task typically needs 10-40 LLM
-# calls; 100 leaves headroom for a stubborn file set before the failure is reported to the parent.
-MAX_DELEGATE_ROUNDS = 100
-# Consecutive tool-failure budget for the sub-agent: a scoped 1-3 file task that fails the same
-# way five times in a row is stuck (wrong lines, wrong API, wrong file state) — report the
-# failure to the parent, which can re-split the task or do it itself. Stricter than the parent's
-# default (10) because the sub-agent has less context to adapt with.
-MAX_DELEGATE_CONSECUTIVE_FAILURES = 5
+# A fork's round budget. A fork starts from the implementor's full transcript, so a subtask
+# that still needs 30+ rounds of its own was split wrong; the budget bounds a stuck fork
+# (with a 100-round budget a stuck delegate burned 850s before its failure reached the parent).
+MAX_FORK_ROUNDS = 30
+# Consecutive tool-failure budget for a fork: a scoped subtask that fails the same way five
+# times in a row is stuck (wrong lines, wrong API, wrong file state) — report the failure to
+# the parent, which can re-split the task or do it itself.
+MAX_FORK_CONSECUTIVE_FAILURES = 5
+# A fork batch must hold at least this many forks: one or two "forks" is delegation with extra
+# steps — the work does not actually parallelize, and the join is pure overhead.
+MIN_FORKS = 3
+# In the transcript joined back into the parent's history, non-write tool results are cut to
+# this many characters; the fork's own messages and its write results stay verbatim. The parent
+# can always re-read anything in full — the shared read cache makes that cheap.
+FORK_JOIN_RESULT_LIMIT = 1500
 
 
-def _delegate_claims(args: list[str], ctx: ToolContext) -> list[str] | str:
-    # Parse `delegate <path...> "task"` into working-tree-relative claim paths (the same `rel`
-    # form the write tools use for write_scope). The final argument is the task — a quoted
+def _fork_claims(args: list[str], ctx: ToolContext) -> list[str] | str:
+    # Parse `fork <path...> "subtask"` into working-tree-relative claim paths (the same `rel`
+    # form the write tools use for write_scope). The final argument is the subtask — a quoted
     # string or a literal block — and every argument before it is a file path. Returns the
     # claim list on success or an error string.
     if len(args) < 2:
-        return ('error: delegate needs at least one file path and a quoted task, '
-                'e.g. $ delegate src/foo.py "add retry handling and a regression test"')
+        return ('error: fork needs at least one file path and a quoted subtask, '
+                'e.g. $ fork src/foo.py "add retry handling and a regression test"')
     task = str(args[-1])
     if not task.strip():
-        return 'error: delegate needs a non-empty task.'
+        return 'error: fork needs a non-empty subtask.'
     # Unquoted words after the file paths are split into separate arguments, so a
-    # single-token final argument behind two or more earlier arguments is an unquoted task
+    # single-token final argument behind two or more earlier arguments is an unquoted subtask
     # misparsed as paths.
     if ' ' not in task and len(args) >= 3:
-        return ('error: the delegate task must be a single quoted string or a literal '
+        return ('error: the fork subtask must be a single quoted string or a literal '
                 f'block; the final token `{task}` was read as a file path '
-                '(e.g. $ delegate src/a.py src/b.py "implement X and test it")')
+                '(e.g. $ fork src/a.py src/b.py "implement X and test it")')
     root = ctx.workdir
     if not root or not os.path.isdir(root):
-        return 'error: delegate has no working directory.'
+        return 'error: fork has no working directory.'
     claims: list[str] = []
     for path in args[:-1]:
-        resolved = _resolve_write_target(root, path, 'delegate')
+        resolved = _resolve_write_target(root, path, 'fork')
         if isinstance(resolved, str):
             return resolved
         _, rel = resolved
@@ -2779,31 +2853,93 @@ def _delegate_claims(args: list[str], ctx: ToolContext) -> list[str] | str:
     return claims
 
 
-async def delegate_tool(args: list[str], ctx: ToolContext | None = None) -> str:
-    """`delegate <path> [path...] "task"` — spawn a delegated sub-implementor that works a
-    disjoint file set in parallel with the parent and any sibling delegates. The sub-agent is a
-    fresh nested tool loop (its own mapper and message history): it reads freely (working-tree
-    reads, read-only git, sandboxed computation) but its write tools are confined to its
-    claimed files (write_scope); it has no run tool (the parent integrates the changes and runs
-    validation), no network, no todo list, no review-request, no punt, and cannot delegate
-    further. It terminates with `$ submit` (completion_mode='submit') carrying its report, which
-    is returned here for the parent to integrate. Multiple `delegate` commands in one batch run
-    concurrently; their file sets must be disjoint (enforced by run_with_tools' dispatch
-    preflight)."""
+_FORK_TOOL_BLOCK_RE = re.compile(
+    r'\[tool:([^\]]+)\]\n(.*?)\n\[/tool:\1\]', re.DOTALL)
+
+
+def _fork_segment(sub_history: list[dict[str, str]],
+                  instruction: str) -> list[dict[str, str]]:
+    """The fork's own conversation: from its instruction message onward (sub_history is the
+    seeded prefix list, and the nested loop appends the fork's rounds to it, so slicing by
+    the prefix's original length would come up empty). If the fork compacted its own
+    history, the instruction is inside the first (summarized) message and no later message
+    starts with it — then the whole history is the segment: the compaction summary carries
+    the fork's early rounds, and joining less would silently lose work from the shared
+    transcript."""
+    head = instruction.split('\n', 1)[0]
+    for i, m in enumerate(sub_history):
+        if m.get('role') == 'user' and (m.get('content') or '').startswith(head):
+            return sub_history[i:]
+    # No verbatim instruction: the fork compacted its own history (the instruction is
+    # inside the first message's summary) and the whole history is the segment — the
+    # summary carries the fork's early rounds, and joining less would silently lose work
+    # from the shared transcript. A fork-side compaction is recognizable because it
+    # rebuilds the first message with the summary marker; the parent's own pre-fork
+    # compaction also leaves the marker there, but then the instruction is still found
+    # verbatim above, so this branch only fires for a fork-side compaction.
+    if sub_history and SUMMARY_MARKER in (sub_history[0].get('content') or ''):
+        return sub_history
+    return []
+
+
+def _join_transcript(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The fork's transcript, shaped for the join into the parent's history: the fork's own
+    (assistant) messages and its write-tool results stay verbatim — they are the work product —
+    while other tool results are cut to FORK_JOIN_RESULT_LIMIT so a fork that read a lot does
+    not permanently bloat the shared history. The parent can re-read anything in full; the
+    shared read cache makes that cheap. Messages without tool blocks (the fork instruction,
+    protocol bounces) pass through unchanged, and the per-round dispatch footer is dropped."""
+    joined: list[dict[str, str]] = []
+    for m in messages:
+        content = m.get('content') or ''
+        if m.get('role') != 'user':
+            joined.append(dict(m))
+            continue
+        blocks = list(_FORK_TOOL_BLOCK_RE.finditer(content))
+        if not blocks:
+            joined.append(dict(m))
+            continue
+        kept: list[str] = []
+        for b in blocks:
+            name, body = b.group(1), b.group(2)
+            if name not in WRITE_TOOLS and len(body) > FORK_JOIN_RESULT_LIMIT:
+                body = (body[:FORK_JOIN_RESULT_LIMIT]
+                        + f'\n…[{len(body) - FORK_JOIN_RESULT_LIMIT} chars truncated in the '
+                          'join; re-read the source if you need it]…')
+            kept.append(f'[tool:{name}]\n{body}\n[/tool:{name}]')
+        joined.append({'role': 'user', 'content': '\n\n'.join(kept)})
+    return joined
+
+
+async def fork_tool(args: list[str],
+                    ctx: ToolContext | None = None) -> tuple[str, list[dict[str, str]]]:
+    """`fork <path> [path...] "subtask"` — fork the implementor: a concurrent copy of this
+    agent that starts from its complete transcript (up to the fork point) and works one
+    independent subtask on a disjoint file set. The fork is a nested tool loop with the
+    implementor's own system prompt: it reads freely (working-tree reads, read-only git,
+    sandboxed computation), its writes are confined to its claimed files (write_scope), and it
+    may run validation — a command scoped to its own files runs in parallel with the sibling
+    forks, while any broader command serializes on the batch's shared lock. It has no network,
+    no todo list, no review-request, no punt, and cannot fork again. It terminates with
+    `$ submit` (completion_mode='submit').
+
+    Returns (report, transcript): the report is the fork's submit payload prefixed with its
+    claimed files (or an error string when the fork failed), and the transcript is the fork's
+    conversation since the fork point, shaped by _join_transcript. The dispatch joins the
+    transcripts back into the parent's history in fork (issue) order. Multiple `fork` commands
+    in one batch (at least MIN_FORKS) run concurrently; their file sets must be disjoint
+    (enforced by run_with_tools' dispatch preflight)."""
     if ctx is None:
-        return 'error: delegate needs an implementor context.'
-    claims = _delegate_claims(args, ctx)
+        return 'error: fork needs an implementor context.', []
+    claims = _fork_claims(args, ctx)
     if isinstance(claims, str):
-        return claims
+        return claims, []
     task = str(args[-1])
-    from marsha.personas import (load_persona, personas_dir)
-    persona_path = os.path.join(personas_dir(), '_impl-editor.md')
-    _persona_name, body = load_persona(persona_path)
     sub_ctx = ToolContext(
-        phase='delegate',
+        phase='fork',
         workdir=ctx.workdir,
         backend=ctx.backend,
-        run_whitelist=None,
+        run_whitelist=ctx.run_whitelist,
         spec_text=ctx.spec_text,
         repository_map=ctx.repository_map,
         constraints=ctx.constraints,
@@ -2814,46 +2950,77 @@ async def delegate_tool(args: list[str], ctx: ToolContext | None = None) -> str:
         read_cache=ctx.read_cache,
         write_scope=frozenset(claims),
         completion_mode='submit',
+        run_lock=ctx.fork_batch_lock,
+        run_scope=frozenset(claims),
     )
-    spec_ctx = ''
-    if ctx.spec_text:
-        spec_ctx = (f'\n## Locked specification\n'
-                    f'{wrap_untrusted("spec", truncate(ctx.spec_text))}\n')
+    # A fork IS the implementor: the same system prompt (with the fork's own tool
+    # instructions) and the same repository orientation as the parent. Imported lazily:
+    # marsha.diff imports this module.
+    from marsha.diff import IMPL_SYSTEM_PROMPT, DIFF_SOURCE_LIMIT
+    system = IMPL_SYSTEM_PROMPT + tool_instructions(sub_ctx)
     if ctx.repository_map:
-        spec_ctx += ('\n## Repository map\n'
-                     + wrap_untrusted('repository-map', truncate(ctx.repository_map)))
+        system += ('\n\n## Repository map (orientation only; not feature requirements)\n'
+                   + wrap_untrusted(
+                       'repository-map', truncate(
+                           ctx.repository_map, limit=DIFF_SOURCE_LIMIT)))
     if ctx.constraints:
-        spec_ctx += ('\n## Repository constraints (context only)\n'
-                     + wrap_untrusted('constraints', truncate(ctx.constraints)))
+        system += ('\n\n## Repository constraints (context only; the locked spec wins)\n'
+                   + wrap_untrusted(
+                       'constraints', truncate(
+                           ctx.constraints, limit=DIFF_SOURCE_LIMIT)))
+    if ctx.run_whitelist:
+        cmd_lines = '\n'.join(f'  {r.display}' for r in ctx.run_whitelist)
+        system += (f'\nCommands you may run in this repository '
+                   f'(whitelisted; anything else is refused):\n{cmd_lines}\n')
     files_block = '\n'.join(f'- `{c}`' for c in claims)
-    request = (
-        'You are a delegated implementor. The parent implementor split the work and gave you '
-        'this task on a disjoint file set; other delegates may be editing other files in the '
-        'same tree concurrently.\n\n'
-        f'## Your task\n{task}\n\n'
+    instruction = (
+        'You are a fork of the implementor: a concurrent copy of this agent, spawned to work '
+        'one independent subtask in parallel with the sibling forks. The conversation above is '
+        'the complete shared history at the fork point — it is your working context, not '
+        'background reading. The sibling forks are editing other files in the same tree right '
+        'now; their work is not visible to you until the join.\n\n'
+        f'## Your subtask\n{task}\n\n'
         f'## Your file scope (the only files you may modify)\n{files_block}\n\n'
+        f'{ctx.fork_siblings}\n'
         'Rules:\n'
         '- Read anything you need (working-tree reads, the read-only git tool, sandboxed '
         'calc), but modify only the files in your scope; writes elsewhere are refused.\n'
-        '- You cannot run the project validation command; the parent integrates your changes '
-        'and runs validation, so make your changes coherent and self-consistent.\n'
-        '- Keep the change scoped to your task; do not refactor unrelated code.\n\n'
-        f'{spec_ctx}'
+        '- You may run validation: a command whose targets are only your own files runs in '
+        'parallel with your siblings; any broader command (the full test suite, typecheck, a '
+        'build) serializes on a lock shared by the batch. Prefer scoped checks; run the full '
+        'validation once, near the end.\n'
+        '- Failures in files outside your scope are your siblings\' in-flight work; do not '
+        'fix them.\n'
+        '- When you submit, your conversation is joined back into the shared history in front '
+        'of the parent (you, after the join) — keep every command in service of the subtask.\n\n'
         'When your work is complete, end with `$ submit '
         f'{LITERAL_BLOCK_OPEN}<report>{LITERAL_BLOCK_CLOSE}` where the report lists each file '
         'you changed with a one-line description, plus any risks, assumptions, or follow-ups '
         'the parent must check. Do not include file contents in the report.')
-    system = body + tool_instructions(sub_ctx)
-    mapper = get_mapper(system, n_results=1, model=sub_ctx.model,
-                        label=f'delegate:{os.path.basename(claims[0])}',
-                        reasoning_effort='medium')
+    # Seed the fork's conversation with the parent's transcript up to the fork point. Copy the
+    # message dicts: compaction inside the fork must not mutate the parent's messages.
+    prefix = [dict(m) for m in (ctx.current_messages or [])[:ctx.current_fork_point]]
+    sub_history = prefix
+    mapper = get_mapper(system, n_results=1, model=ctx.model,
+                        label=f'fork:{os.path.basename(claims[0])}',
+                        reasoning_effort='high')
     try:
         report = await run_with_tools(
-            mapper, request, sub_ctx, max_rounds=MAX_DELEGATE_ROUNDS,
-            max_consecutive_failures=MAX_DELEGATE_CONSECUTIVE_FAILURES)
+            mapper, instruction, sub_ctx, max_rounds=MAX_FORK_ROUNDS,
+            max_consecutive_failures=MAX_FORK_CONSECUTIVE_FAILURES,
+            history=sub_history)
     except Exception as e:
-        return f'error: the delegate failed: {e}'
-    return (f'delegate completed for {", ".join(claims)}:\n{report}')
+        # A fork that never reaches `$ submit` (protocol budget, round budget, or repeated
+        # tool failures): its partial work remains in the tree, and the partial transcript is
+        # joined back so the parent can see exactly what the fork did before stopping. The
+        # closing note keeps the spliced conversation's role alternation intact.
+        sub_history.append({'role': 'assistant', 'content':
+                            f'(this fork stopped before submitting: {e} — its changes so '
+                            'far remain in the working tree; audit them before continuing)'})
+        return (f'error: fork failed for {", ".join(claims)}: {e}',
+                _join_transcript(_fork_segment(sub_history, instruction)))
+    return (f'{", ".join(claims)}: {report}',
+            _join_transcript(_fork_segment(sub_history, instruction)))
 
 
 async def punt_tool(args: list[str], ctx: ToolContext | None = None) -> str:
@@ -3060,15 +3227,19 @@ def agnostic_tool_commands(ctx: ToolContext | None = None) -> dict[str, ToolComm
                             'refresh repository exploration or conventions when a question '
                             'arises during implementation',
                             lambda args, _c=ctx: punt_tool(args, _c)),
-        'delegate': ToolCommand(
-            'delegate', CATEGORY_DELEGATE,
-            '$ delegate <path> [path...] "task"',
-            'spawn a delegated sub-implementor on a disjoint file set; batch up to five '
-            'delegate commands in one turn to run them concurrently (their file sets must '
-            'be disjoint); the delegate reads freely, writes only its claimed files, cannot '
-            'run validation, and reports back — you integrate its changes and run validation '
-            'yourself',
-            lambda args, _c=ctx: delegate_tool(args, _c)),
+        'fork': ToolCommand(
+            'fork', CATEGORY_FORK,
+            '$ fork <path> [path...] "subtask"',
+            'fork yourself to work one independent subtask on a disjoint file set in '
+            'parallel: the fork starts from your complete transcript and is a copy of you; '
+            'batch 3-5 fork commands in one turn (at least 3 — one or two is doing it '
+            'yourself), their file sets must be disjoint and the batch must contain only '
+            'fork commands; each fork reads freely, writes only its claimed files, may run '
+            'validation (commands scoped to its own files run in parallel, broader commands '
+            'serialize on a shared lock), and its transcript is joined back into this '
+            'conversation in the order the forks were issued — then audit it and validate '
+            'the integrated tree',
+            lambda args, _c=ctx: fork_tool(args, _c)),
     }
     if review_submission_enabled(ctx):
         commands['submit-review'] = ToolCommand(
@@ -3495,8 +3666,9 @@ def _has_active_command_line(text: str, commands: dict[str, ToolCommand]) -> boo
 
 
 async def execute_command(commands: dict[str, ToolCommand], name: str, args: list[str],
-                          page: int | None = None) -> str:
-    """Run one fake-terminal command and return its output text. Errors are
+                          page: int | None = None) -> Any:
+    """Run one fake-terminal command and return its output (CommandResult: text for
+    every command, (report, transcript) for `fork`). Errors are
     returned as `error: ...` text so the model can see what went wrong and
     adapt, instead of the loop raising. `page` is forwarded only to commands
     that paginate long output (ToolCommand.accepts_page); others ignore it."""
@@ -3880,6 +4052,18 @@ def _terminal_direction(ctx: ToolContext) -> str:
             'your next command(s).')
 
 
+def _fork_join_direction() -> str:
+    """The integration instruction that follows a fork batch's results: the forks' transcripts
+    are now part of this conversation, in the order the forks were issued. The implementor
+    audits what each fork actually did (its writes are verbatim above), validates the
+    integrated tree, and does over any subtask a fork failed to finish."""
+    return ('The fork transcripts above are now part of this shared history, in the order the '
+            'forks were issued. Each fork\'s writes are verbatim; other tool results are '
+            'truncated (re-read any file to see it in full). Before continuing: audit each '
+            'fork\'s changes against its subtask, run the project validation on the integrated '
+            'tree, and do yourself any subtask a fork failed or only partially finished.')
+
+
 async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | None = None,
                          debug: bool = False, max_rounds: int = MAX_TOOL_ROUNDS,
                          max_consecutive_failures: int | None = None,
@@ -4238,9 +4422,10 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             return completion
         finished_batch_bounces = 0
         empty_finish_bounces = 0
-        # Execute all batched commands and collect their results. `delegate` commands run
-        # concurrently (their sub-agents work disjoint file sets, verified below); every other
-        # command in the batch runs serially in batch order.
+        # Execute all batched commands and collect their results. `fork` commands run
+        # concurrently (their forks work disjoint file sets, verified below) and their
+        # transcripts are joined back into this history in issue order; every other command
+        # in the batch runs serially in batch order.
         protocol_bounces = 0
         names = ', '.join(c.name for c in pending_cmds)
         if debug:
@@ -4248,73 +4433,106 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
         log(f'tools round {round_ + 1}/{max_rounds}: {names}')
         review_submission_bounces = 0
         preflight_errors: dict[int, str] = {}
-        delegate_idx = [i for i, pc in enumerate(pending_cmds)
-                        if pc.name == 'delegate' and pc.name in commands]
-        if delegate_idx:
-            # Dispatch invariants, checked before any sub-agent launches: claims within the
-            # batch must be disjoint; no other command in the batch may write a claimed file
-            # or run validation on a tree the delegates are still editing (the parent runs it
-            # after integrating the reports). A refused command gets an error result and does
-            # not execute.
-            claimed: dict[str, int] = {}
-            for i in delegate_idx:
-                claims = _delegate_claims(pending_cmds[i].args, ctx)
-                if isinstance(claims, str):
-                    preflight_errors[i] = claims
-                    continue
-                # Claims are all-or-nothing: a refused delegate must not leave a partial
-                # claim behind that starves a later, valid one.
-                conflict = next((rel for rel in claims if rel in claimed), None)
-                if conflict is not None:
+        fork_idx = [i for i, pc in enumerate(pending_cmds)
+                    if pc.name == 'fork' and pc.name in commands]
+        launch_idx: list[int] = []
+        if fork_idx:
+            # A fork batch is forks only, and it holds at least MIN_FORKS forks: one or two
+            # "forks" is delegation with extra steps (the work does not actually parallelize),
+            # and mixing other commands into the batch would blur the fork point the
+            # transcripts join at. A refused command gets an error result and does not execute.
+            if len(fork_idx) < MIN_FORKS:
+                for i in fork_idx:
                     preflight_errors[i] = (
-                        f'error: {conflict} is already claimed by another delegate in this '
-                        'batch; file sets must be disjoint, so this delegate was not '
-                        'launched')
-                else:
-                    for rel in claims:
-                        claimed[rel] = i
-            for i, pc in enumerate(pending_cmds):
-                if i in preflight_errors or pc.name == 'delegate':
-                    continue
-                if pc.name == 'run':
-                    preflight_errors[i] = ('error: run is unavailable while delegates run '
-                                           'in this batch; issue it after the delegates '
-                                           'report so validation sees the integrated tree')
-                elif pc.name in WRITE_TOOLS and pc.args and ctx.workdir:
-                    resolved = _resolve_write_target(
-                        ctx.workdir, pc.args[0], pc.name)
-                    if not isinstance(resolved, str):
-                        _target, rel = resolved
-                        if rel in claimed:
-                            preflight_errors[i] = (
-                                f'error: {rel} is claimed by a delegate running in this '
-                                'batch; wait for its report and make this change after '
-                                'integrating')
+                        f'error: fork needs at least {MIN_FORKS} independent subtasks in one '
+                        f'batch (you issued {len(fork_idx)}); if the work does not split into '
+                        f'{MIN_FORKS} or more disjoint subtasks, do it yourself')
+            else:
+                for i, pc in enumerate(pending_cmds):
+                    if i not in fork_idx:
+                        preflight_errors[i] = (
+                            'error: a fork batch contains only fork commands; issue this '
+                            'command before or after the fork batch')
+                # Dispatch invariant, checked before any fork launches: claims within the
+                # batch must be disjoint, so no two forks edit the same file.
+                claimed: dict[str, int] = {}
+                batch: list[tuple[str, list[str]]] = []
+                for i in fork_idx:
+                    claims = _fork_claims(pending_cmds[i].args, ctx)
+                    if isinstance(claims, str):
+                        preflight_errors[i] = claims
+                        continue
+                    # Claims are all-or-nothing: a refused fork must not leave a partial claim
+                    # behind that starves a later, valid one.
+                    conflict = next((rel for rel in claims if rel in claimed), None)
+                    if conflict is not None:
+                        preflight_errors[i] = (
+                            f'error: {conflict} is already claimed by another fork in this '
+                            'batch; file sets must be disjoint, so this fork was not launched')
+                    else:
+                        for rel in claims:
+                            claimed[rel] = i
+                        batch.append((str(pending_cmds[i].args[-1]), claims))
+                launch_idx = [i for i in fork_idx if i not in preflight_errors]
+                if launch_idx and len(launch_idx) < MIN_FORKS:
+                    # Claim conflicts shrank the batch below the minimum: a 2-fork batch is
+                    # not a fork batch, so refuse the whole thing and let the parent re-split.
+                    for i in launch_idx:
+                        preflight_errors[i] = (
+                            f'error: only {len(launch_idx)} valid fork(s) remain after claim '
+                            f'conflicts; fork needs at least {MIN_FORKS} in one batch — '
+                            're-split the work with disjoint file sets')
+                    launch_idx = []
+                    batch = []
+                if launch_idx:
+                    # Sibling context for each fork's seed instruction, in issue order.
+                    lines = [f'- {task} — files: {", ".join(f"`{c}`" for c in cs)}'
+                             for task, cs in batch]
+                    ctx.fork_siblings = ('## The forks in this batch (you are one of them)\n'
+                                         + '\n'.join(lines))
+                    # The batch's shared run lock: a fork's unscoped `run` command serializes
+                    # on it so the full suite never overlaps a sibling's in-flight edits.
+                    ctx.fork_batch_lock = asyncio.Lock()
 
-        async def _execute(pc: PendingCommand) -> str:
+        async def _execute(pc: PendingCommand) -> Any:
             return await execute_command(commands, pc.name, pc.args, page=pc.page)
 
         results_by_pc: dict[int, str] = {}
+        fork_transcripts: list[list[dict[str, str]]] = []
+        if launch_idx:
+            # Fork-and-join: every fork starts from the parent's transcript up to the fork
+            # point — this round's fork commands included (the assistant message is appended
+            # before the forks launch, so a fork's seeded conversation keeps strict role
+            # alternation and sees exactly what the parent knew and decided) — works its
+            # subtask concurrently, and its conversation is joined back into this history
+            # below in issue order. gather preserves issue order in `done` regardless of
+            # completion order.
+            messages.append({'role': 'assistant', 'content': text})
+            ctx.current_messages = messages
+            ctx.current_fork_point = len(messages)
+            tasks = [asyncio.ensure_future(_execute(pending_cmds[i]))
+                     for i in launch_idx]
+            try:
+                done = await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+            for i, result in zip(launch_idx, done):
+                if isinstance(result, tuple):
+                    report, transcript = result
+                else:
+                    report, transcript = str(result), []
+                results_by_pc[i] = report
+                fork_transcripts.append(transcript)
         for i, pc in enumerate(pending_cmds):
             if i in preflight_errors:
                 results_by_pc[i] = preflight_errors[i]
                 continue
-            if pc.name != 'delegate':
-                results_by_pc[i] = await _execute(pc)
-        if delegate_idx:
-            launch_idx = [i for i in delegate_idx if i not in preflight_errors]
-            if launch_idx:
-                tasks = [asyncio.ensure_future(_execute(pending_cmds[i]))
-                         for i in launch_idx]
-                try:
-                    done = await asyncio.gather(*tasks)
-                except BaseException:
-                    for t in tasks:
-                        t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    raise
-                for i, result in zip(launch_idx, done):
-                    results_by_pc[i] = result
+            if i in launch_idx:
+                continue
+            results_by_pc[i] = await _execute(pc)
         results: list[str] = []
         for i, pc in enumerate(pending_cmds):
             label = pc.name if pc.name in commands else 'command'
@@ -4332,13 +4550,25 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             elif pc.name in SOURCE_TOOLS and not result.startswith('error:'):
                 ctx.sources.append((pc.line, result))
             results.append(wrap_untrusted(label, result))
-        block = ('\n\n'.join(results)
-                 + '\n\nIf you need more information, end your next response with one or '
-                   'more `$` command lines (up to 5 per turn). ' + _terminal_direction(ctx))
-        messages.extend([
-            {'role': 'assistant', 'content': text},
-            {'role': 'user', 'content': block},
-        ])
+        if launch_idx:
+            # The join: the forks' transcripts (in issue order) are spliced between the fork
+            # commands and the batch results, so the implementor's history stays one
+            # continuous transcript — the parent's next turn sees exactly what each fork read,
+            # wrote, and concluded, and a stopped fork's partial work is visible too.
+            block = ('\n\n'.join(results)
+                     + '\n\n' + _fork_join_direction()
+                     + ' ' + _terminal_direction(ctx))
+            for transcript in fork_transcripts:
+                messages.extend(transcript)
+            messages.append({'role': 'user', 'content': block})
+        else:
+            block = ('\n\n'.join(results)
+                     + '\n\nIf you need more information, end your next response with one or '
+                       'more `$` command lines (up to 5 per turn). ' + _terminal_direction(ctx))
+            messages.extend([
+                {'role': 'assistant', 'content': text},
+                {'role': 'user', 'content': block},
+            ])
     if ctx.phase.startswith('implement'):
         raise ToolFailureLimitExceeded(
             f'tool round limit ({max_rounds}) reached before standalone `$ finished`')
