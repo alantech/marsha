@@ -422,6 +422,11 @@ class ToolContext:
     # subtasks and claimed files of every fork in the batch, in issue order. Each fork's seed
     # instruction carries it so a fork knows what its siblings are working on.
     fork_siblings: str = ''
+    # The number of forks in the current batch (set by the dispatch preflight): the
+    # implementor's round budget is divvied across it (IMPL_MAX_TOOL_ROUNDS // size per
+    # fork), so a batch collectively spends no more rounds than the parent would solo.
+    # 0 outside a batch — a directly-called fork counts as a batch of one.
+    fork_batch_size: int = 0
 
 
 @dataclasses.dataclass
@@ -2804,10 +2809,11 @@ async def review_request_tool(args: list[str], ctx: ToolContext | None = None) -
 WRITE_TOOLS = {'write-file', 'edit-file', 'remove-lines-from-file',
                'replace-lines-in-file', 'append-file'}
 
-# A fork's round budget. A fork starts from the implementor's full transcript, so a subtask
-# that still needs 30+ rounds of its own was split wrong; the budget bounds a stuck fork
-# (with a 100-round budget a stuck delegate burned 850s before its failure reached the parent).
-MAX_FORK_ROUNDS = 30
+# A fork's round budget is the implementor's full round budget (diff.IMPL_MAX_TOOL_ROUNDS)
+# divvied across its batch: a batch of N forks gets IMPL_MAX_TOOL_ROUNDS // N rounds each,
+# so a batch collectively spends no more rounds than the parent would spending them solo —
+# at N-way parallel speed. The spend cap remains the real governor in short-budget runs;
+# this is the runaway-loop backstop.
 # Consecutive tool-failure budget for a fork: a scoped subtask that fails the same way five
 # times in a row is stuck (wrong lines, wrong API, wrong file state) — report the failure to
 # the parent, which can re-split the task or do it itself.
@@ -2956,7 +2962,7 @@ async def fork_tool(args: list[str],
     # A fork IS the implementor: the same system prompt (with the fork's own tool
     # instructions) and the same repository orientation as the parent. Imported lazily:
     # marsha.diff imports this module.
-    from marsha.diff import IMPL_SYSTEM_PROMPT, DIFF_SOURCE_LIMIT
+    from marsha.diff import IMPL_SYSTEM_PROMPT, DIFF_SOURCE_LIMIT, IMPL_MAX_TOOL_ROUNDS
     system = IMPL_SYSTEM_PROMPT + tool_instructions(sub_ctx)
     if ctx.repository_map:
         system += ('\n\n## Repository map (orientation only; not feature requirements)\n'
@@ -3004,9 +3010,12 @@ async def fork_tool(args: list[str],
     mapper = get_mapper(system, n_results=1, model=ctx.model,
                         label=f'fork:{os.path.basename(claims[0])}',
                         reasoning_effort='high')
+    # The batch's share of the implementor's round budget: N forks divvy the budget N ways
+    # (a directly-called fork is a batch of one and gets the whole budget).
+    fork_max_rounds = max(1, IMPL_MAX_TOOL_ROUNDS // max(ctx.fork_batch_size, 1))
     try:
         report = await run_with_tools(
-            mapper, instruction, sub_ctx, max_rounds=MAX_FORK_ROUNDS,
+            mapper, instruction, sub_ctx, max_rounds=fork_max_rounds,
             max_consecutive_failures=MAX_FORK_CONSECUTIVE_FAILURES,
             history=sub_history)
     except Exception as e:
@@ -4493,6 +4502,9 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                     # The batch's shared run lock: a fork's unscoped `run` command serializes
                     # on it so the full suite never overlaps a sibling's in-flight edits.
                     ctx.fork_batch_lock = asyncio.Lock()
+                    # Divvy the implementor's round budget across the batch (see the
+                    # fork round-budget note above the constants).
+                    ctx.fork_batch_size = len(launch_idx)
 
         async def _execute(pc: PendingCommand) -> Any:
             return await execute_command(commands, pc.name, pc.args, page=pc.page)

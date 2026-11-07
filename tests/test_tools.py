@@ -3967,6 +3967,7 @@ def test_fork_spawn_contract(tmp_path: Any) -> Any:
         {'role': 'assistant', 'content': '$ fork a.py "task one"'},
     ]
     ctx.current_fork_point = 2
+    ctx.fork_batch_size = 3
     captured: dict[str, Any] = {}
     systems: list[str] = []
 
@@ -4001,7 +4002,8 @@ def test_fork_spawn_contract(tmp_path: Any) -> Any:
     # No batch lock outside a fork batch: the fork's runs are unscoped-locked or not
     # locked at all.
     assert sub.run_lock is None
-    assert captured['rounds'] == tools.MAX_FORK_ROUNDS
+    # The batch's share of the implementor's round budget: 3 forks divvy 1,000,000 ways.
+    assert captured['rounds'] == 1_000_000 // 3
     assert captured['failures'] == tools.MAX_FORK_CONSECUTIVE_FAILURES
     # The fork seeds from the parent's transcript at the fork point — as dict copies,
     # so compaction inside the fork can never mutate the parent's messages.
