@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from marsha.config import resolve_provider
 from marsha.utils import write_file
 
 # Price per 1024 tokens (input, output), matched by longest model name prefix
@@ -34,6 +35,45 @@ def price_known(model: str) -> bool:
     return any(model.startswith(prefix) for prefix in PRICING_MODEL)
 
 
+# Prompt-cache economics, as a multiplier on the model's base input price. OpenAI caches
+# request prefixes automatically (no markers) and bills the cached portion of prompt_tokens
+# at 50% of the base input price. Anthropic requires explicit cache_control breakpoints;
+# cached reads bill at 0.1x and cache creation (the write of a new entry) at 1.25x.
+OPENAI_CACHED_INPUT_MULTIPLIER = 0.5
+ANTHROPIC_CACHE_READ_MULTIPLIER = 0.1
+ANTHROPIC_CACHE_WRITE_MULTIPLIER = 1.25
+
+
+def usage_cache_slices(usage: Any) -> tuple[int, int]:
+    """(cached-read input tokens, cache-write input tokens) from a usage object, whichever
+    provider shaped it: the normalized Claude Usage exposes them directly; the raw OpenAI
+    usage reports the cached portion of prompt_tokens under prompt_tokens_details."""
+    cached = getattr(usage, 'cache_read_tokens', 0) or 0
+    cache_write = getattr(usage, 'cache_write_tokens', 0) or 0
+    if not cached:
+        details = getattr(usage, 'prompt_tokens_details', None)
+        cached = getattr(details, 'cached_tokens', 0) or 0
+    return cached, cache_write
+
+
+def input_cost(model: str, prompt_tokens: int, cached_tokens: int = 0,
+               cache_write_tokens: int = 0) -> float:
+    """The input-side cost of one response, billing cached tokens at their provider's
+    discounted price. On OpenAI, `prompt_tokens` INCLUDES the cached portion; on Anthropic,
+    the caller passes the true input total (base + cache reads + cache writes) with the
+    cache slices broken out separately."""
+    in_price, _out_price = price_for(model)
+    if resolve_provider() == 'anthropic':
+        base = max(0, prompt_tokens - cached_tokens - cache_write_tokens)
+        billed = (base
+                  + cached_tokens * ANTHROPIC_CACHE_READ_MULTIPLIER
+                  + cache_write_tokens * ANTHROPIC_CACHE_WRITE_MULTIPLIER)
+    else:
+        base = max(0, prompt_tokens - cached_tokens)
+        billed = base + cached_tokens * OPENAI_CACHED_INPUT_MULTIPLIER
+    return billed * in_price / 1024
+
+
 class ModelStats:
     def __init__(self, name: str, input_tokens: int, output_tokens: int,
                  input_cost: float, output_cost: float, total_cost: float) -> None:
@@ -61,9 +101,10 @@ class StageStats:
             ms = self.models.get(r.model)
             if ms is None:
                 ms = self.models[r.model] = ModelStats(r.model, 0, 0, 0, 0, 0)
-            in_price, out_price = price_for(r.model)
+            _in_price, out_price = price_for(r.model)
+            cached, cache_write = usage_cache_slices(usage)
             ms.input_tokens += usage.prompt_tokens
-            ms.input_cost += usage.prompt_tokens * in_price / 1024
+            ms.input_cost += input_cost(r.model, usage.prompt_tokens, cached, cache_write)
             ms.output_tokens += usage.completion_tokens
             ms.output_cost += usage.completion_tokens * out_price / 1024
             ms.total_cost = ms.input_cost + ms.output_cost
@@ -138,10 +179,15 @@ class MarshaStats:
 stats = MarshaStats()
 
 # Global cost accumulator for --max-price and the cost summaries used by the headless commands.
-# Updated by the mappers on every LLM call (including compile's staged stats).
+# Updated by the mappers on every LLM call (including compile's staged stats). The cached
+# counters track the prompt-cache slices so the summary can show how much of the input was
+# billed at the provider's discounted cache price (and whether the stable prefixes are
+# actually hitting the cache).
 _global_cost: float = 0.0
 _global_in_tokens: int = 0
 _global_out_tokens: int = 0
+_global_cached_tokens: int = 0
+_global_cache_write_tokens: int = 0
 _max_price: float | None = None
 
 
@@ -155,10 +201,13 @@ class PriceLimitExceeded(BaseException):
 
 def begin_invocation(max_price: float | None) -> None:
     """Reset per-command usage and install its optional estimated-spend limit."""
-    global _global_cost, _global_in_tokens, _global_out_tokens, _max_price
+    global _global_cost, _global_in_tokens, _global_out_tokens
+    global _global_cached_tokens, _global_cache_write_tokens, _max_price
     _global_cost = 0.0
     _global_in_tokens = 0
     _global_out_tokens = 0
+    _global_cached_tokens = 0
+    _global_cache_write_tokens = 0
     _max_price = max_price
 
 
@@ -195,13 +244,16 @@ def check_price_limit() -> None:
             f'--max-price ${_max_price:.6f}; stopping before another model request')
 
 
-def record_usage(model: str, prompt_tokens: int, completion_tokens: int) -> None:
-    in_price, out_price = price_for(model)
+def record_usage(model: str, prompt_tokens: int, completion_tokens: int,
+                 cached_tokens: int = 0, cache_write_tokens: int = 0) -> None:
     global _global_cost, _global_in_tokens, _global_out_tokens
+    global _global_cached_tokens, _global_cache_write_tokens
     _global_in_tokens += prompt_tokens
     _global_out_tokens += completion_tokens
-    _global_cost += (prompt_tokens * in_price +
-                     completion_tokens * out_price) / 1024
+    _global_cached_tokens += cached_tokens
+    _global_cache_write_tokens += cache_write_tokens
+    _global_cost += (input_cost(model, prompt_tokens, cached_tokens, cache_write_tokens)
+                     + completion_tokens * price_for(model)[1] / 1024)
 
 
 def global_cost() -> float:
@@ -212,8 +264,18 @@ def global_tokens() -> tuple[int, int]:
     return _global_in_tokens, _global_out_tokens
 
 
+def global_cache_tokens() -> tuple[int, int]:
+    """(cached-read input tokens, cache-write input tokens) so far this invocation."""
+    return _global_cached_tokens, _global_cache_write_tokens
+
+
 def format_cost() -> str:
     in_tok, out_tok = global_tokens()
+    cached, cache_write = global_cache_tokens()
     cost = global_cost()
+    if cached or cache_write:
+        return (f'Total cost: ${round(cost, 2)} '
+                f'({in_tok:,} input, {out_tok:,} output tokens; '
+                f'{cached:,} cached input, {cache_write:,} cache-write input)')
     return (f'Total cost: ${round(cost, 2)} '
             f'({in_tok:,} input, {out_tok:,} output tokens)')

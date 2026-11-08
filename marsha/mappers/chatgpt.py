@@ -70,9 +70,15 @@ async def retry_chat_completion(query: dict[str, Any], model: str | None = None,
         else:
             t2 = time.time()
             total_tokens = out.usage.total_tokens if out.usage is not None else 9001
+            # OpenAI caches request prefixes automatically (no markers); the response reports
+            # how much of this request's input came from the cache at the discounted price.
+            # prompt_tokens INCLUDES the cached portion.
+            cached_tokens = 0
             if out.usage is not None:
+                details = getattr(out.usage, 'prompt_tokens_details', None)
+                cached_tokens = getattr(details, 'cached_tokens', 0) or 0
                 record_usage(query['model'], out.usage.prompt_tokens,
-                             out.usage.completion_tokens)
+                             out.usage.completion_tokens, cached_tokens=cached_tokens)
             else:
                 ensure_usage_available()
             contents = [choice.message.content for choice in out.choices]
@@ -90,8 +96,13 @@ async def retry_chat_completion(query: dict[str, Any], model: str | None = None,
             progress(f'Chat query took {prettify_time_delta(t2 - t1)}, '
                      f'started at {prettify_time_delta(t1 - t0)}, '
                      f'ms/chars = {(t2 - t1) * 1000 / total_tokens}')
-            log(f'<= {label}: done in {prettify_time_delta(t2 - t1)} '
-                f'(model={query["model"]})')
+            if out.usage is not None and cached_tokens:
+                log(f'<= {label}: done in {prettify_time_delta(t2 - t1)} '
+                    f'(model={query["model"]}, cached {cached_tokens:,}/{out.usage.prompt_tokens:,} '
+                    f'input tokens)')
+            else:
+                log(f'<= {label}: done in {prettify_time_delta(t2 - t1)} '
+                    f'(model={query["model"]})')
             return out
         if max_tries == 0:
             raise Exception('Could not execute chat completion')
@@ -108,11 +119,12 @@ class ChatGPTMapper(BaseMapper):
     max_retries: int
     n_results: int
     stats_stage: str | None
+    cache_stable_prefix: int
 
     def __init__(self, system: str, model: str | None = None, max_tokens: int | None = None,
                  reasoning_effort: str | None = None, seed: int | None = None, max_retries: int = 3,
                  n_results: int = 1, stats_stage: str | None = None,
-                 label: str | None = None) -> None:
+                 label: str | None = None, cache_stable_prefix: int = 0) -> None:
         BaseMapper.__init__(self)
         self.system = system
         self.model = model
@@ -123,6 +135,10 @@ class ChatGPTMapper(BaseMapper):
         self.n_results = n_results
         self.stats_stage = stats_stage
         self.label = label
+        # Accepted for signature parity with ClaudeMapper (which marks the stable prefix with
+        # an explicit cache breakpoint). OpenAI caches request prefixes automatically, so no
+        # marker is needed and this is intentionally unused here.
+        self.cache_stable_prefix = cache_stable_prefix
 
     async def transform(self, user_request: Any) -> Any:
         # A bare string is a single user message; a list of {'role', 'content'}

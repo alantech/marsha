@@ -25,14 +25,22 @@ DEFAULT_MAX_TOKENS = 32768
 
 
 class Usage():
-    """OpenAI-shaped usage so stats.py can consume both providers"""
+    """OpenAI-shaped usage so stats.py can consume both providers. prompt_tokens is the
+    TRUE input total (base + cache reads + cache writes); the cache slices are broken out
+    separately because the provider bills them at discounted (read) and premium (write)
+    prices. On Anthropic, usage.input_tokens EXCLUDES the cache tokens."""
 
     prompt_tokens: int
     completion_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
 
-    def __init__(self, prompt_tokens: int, completion_tokens: int) -> None:
+    def __init__(self, prompt_tokens: int, completion_tokens: int,
+                 cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> None:
         self.prompt_tokens = prompt_tokens
         self.completion_tokens = completion_tokens
+        self.cache_read_tokens = cache_read_tokens
+        self.cache_write_tokens = cache_write_tokens
 
 
 class NormalizedResponse():
@@ -47,8 +55,17 @@ class NormalizedResponse():
 
 
 def normalize_response(res: Message) -> NormalizedResponse:
-    return NormalizedResponse(
-        res.model, Usage(res.usage.input_tokens, res.usage.output_tokens))
+    total_in, cache_read, cache_write = cache_slices(res.usage)
+    return NormalizedResponse(res.model, Usage(
+        total_in, res.usage.output_tokens, cache_read, cache_write))
+
+
+def cache_slices(usage: Any) -> tuple[int, int, int]:
+    """(true input total, cache-read tokens, cache-write tokens) from a raw Anthropic usage
+    object. input_tokens excludes the cache tokens, so the true total sums all three."""
+    cache_read = getattr(usage, 'cache_read_input_tokens', 0) or 0
+    cache_write = getattr(usage, 'cache_creation_input_tokens', 0) or 0
+    return (usage.input_tokens + cache_read + cache_write, cache_read, cache_write)
 
 
 def response_text(res: Message) -> str:
@@ -97,23 +114,29 @@ async def retry_message_create(query: dict[str, Any], model: str | None = None,
             time.sleep(3 / max_tries)
         else:
             text = response_text(out)
+            total_in, cache_read, cache_write = cache_slices(out.usage)
             if not text.strip() and empty_response_retries < MAX_EMPTY_RESPONSE_RETRIES:
                 empty_response_retries += 1
-                record_usage(query['model'], out.usage.input_tokens,
-                             out.usage.output_tokens)
+                record_usage(query['model'], total_in, out.usage.output_tokens,
+                             cached_tokens=cache_read, cache_write_tokens=cache_write)
                 log(f'<= {label}: empty completion (model={query["model"]}, '
                     f'stop_reason={out.stop_reason or "unknown"}); retry '
                     f'{empty_response_retries}/{MAX_EMPTY_RESPONSE_RETRIES}')
                 continue
             t2 = time.time()
-            total_tokens = out.usage.input_tokens + out.usage.output_tokens
+            total_tokens = total_in + out.usage.output_tokens
             progress(f'Chat query took {prettify_time_delta(t2 - t1)}, '
                      f'started at {prettify_time_delta(t1 - t0)}, '
                      f'ms/chars = {(t2 - t1) * 1000 / total_tokens}')
-            log(f'<= {label}: done in {prettify_time_delta(t2 - t1)} '
-                f'(model={query["model"]})')
-            record_usage(query['model'], out.usage.input_tokens,
-                         out.usage.output_tokens)
+            if cache_read:
+                log(f'<= {label}: done in {prettify_time_delta(t2 - t1)} '
+                    f'(model={query["model"]}, cached {cache_read:,}/{total_in:,} '
+                    f'input tokens)')
+            else:
+                log(f'<= {label}: done in {prettify_time_delta(t2 - t1)} '
+                    f'(model={query["model"]})')
+            record_usage(query['model'], total_in, out.usage.output_tokens,
+                         cached_tokens=cache_read, cache_write_tokens=cache_write)
             return out
         if max_tries == 0:
             raise Exception('Could not execute message creation')
@@ -134,7 +157,7 @@ class ClaudeMapper(BaseMapper):
     def __init__(self, system: str, model: str | None = None, max_tokens: int | None = None,
                  reasoning_effort: str | None = None, seed: int | None = None, max_retries: int = 3,
                  n_results: int = 1, stats_stage: str | None = None,
-                 label: str | None = None) -> None:
+                 label: str | None = None, cache_stable_prefix: int = 0) -> None:
         BaseMapper.__init__(self)
         self.system = system
         self.model = model
@@ -146,15 +169,40 @@ class ClaudeMapper(BaseMapper):
         self.n_results = n_results
         self.stats_stage = stats_stage
         self.label = label
+        # When > 0, the first `cache_stable_prefix` messages of the conversation are a
+        # byte-stable shared prefix (e.g. a fork's seeded parent transcript, identical across
+        # every fork in its batch): the last of them carries a cache breakpoint so sibling
+        # forks and later rounds read it at the 0.1x cache price instead of re-prefilling it.
+        self.cache_stable_prefix = max(0, cache_stable_prefix)
 
     async def transform(self, user_request: Any) -> Any:
         # A bare string is a single user message; a list of {'role', 'content'}
         # dicts is a whole prior conversation (the tool-use follow-up calls).
         if isinstance(user_request, str):
             user_request = [{'role': 'user', 'content': user_request}]
+        # Anthropic prompt caching is explicit: a cache_control breakpoint marks the end of a
+        # cacheable segment. The system prompt is a stable prefix for every request of this
+        # mapper, so it always gets one; when a stable message prefix was declared (cache
+        # breakpoint at its end), later rounds and sibling mappers sharing it (fork batches)
+        # read it from cache at the discounted price.
+        system_blocks: list[dict[str, Any]] = [{
+            'type': 'text',
+            'text': self.system,
+            'cache_control': {'type': 'ephemeral'},
+        }]
+        messages: list[dict[str, Any]] = []
+        for i, m in enumerate(user_request):
+            m = dict(m)
+            if 0 < self.cache_stable_prefix and i == self.cache_stable_prefix - 1:
+                m['content'] = [{
+                    'type': 'text',
+                    'text': m['content'],
+                    'cache_control': {'type': 'ephemeral'},
+                }]
+            messages.append(m)
         query_obj: dict[str, Any] = {
-            'system': self.system,
-            'messages': list(user_request),
+            'system': system_blocks,
+            'messages': messages,
         }
         if self.max_tokens is not None:
             query_obj['max_tokens'] = self.max_tokens

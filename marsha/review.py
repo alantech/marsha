@@ -514,6 +514,10 @@ def build_review_message(stat_text: str, base_name: str, base_ref: str,
             'specification itself could be improved, that is not a code finding — do not '
             'report it.')
         parts.extend(context_blocks)
+    # The diffstat is the last section on purpose: it is the only part that changes between
+    # review waves of one run, so keeping it last preserves a byte-stable prompt prefix
+    # (the protocol text and the spec context) that the provider's prompt cache can serve
+    # at the discounted price. Do not move per-wave content above it.
     parts.append('# Changed files (git diff --stat)\n\n' + stat_text)
     return '\n\n'.join(parts)
 

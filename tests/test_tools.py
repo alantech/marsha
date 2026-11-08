@@ -3886,7 +3886,10 @@ def test_claude_mapper_accepts_conversation() -> None:
              {'role': 'assistant', 'content': 'b'},
              {'role': 'user', 'content': 'c'}]))
     assert out == 'out'
-    assert seen['query']['system'] == 'SYS'
+    # The system prompt always carries a cache breakpoint (it is stable for the mapper's life).
+    assert seen['query']['system'] == [{
+        'type': 'text', 'text': 'SYS', 'cache_control': {'type': 'ephemeral'}}]
+    # No stable prefix declared: messages keep their plain string content.
     assert seen['query']['messages'] == [{'role': 'user', 'content': 'a'},
                                          {'role': 'assistant', 'content': 'b'},
                                          {'role': 'user', 'content': 'c'}]
@@ -3980,8 +3983,11 @@ def test_fork_spawn_contract(tmp_path: Any) -> Any:
         captured['history'] = kwargs.get('history')
         return 'changed a.py: added retry handling'
 
+    mapper_kwargs: list[dict[str, Any]] = []
+
     def fake_get_mapper(system: Any, **kwargs: Any) -> Any:
         systems.append(system)
+        mapper_kwargs.append(kwargs)
         return object()
 
     with patch.object(tools, 'get_mapper', new=fake_get_mapper), \
@@ -4024,6 +4030,9 @@ def test_fork_spawn_contract(tmp_path: Any) -> Any:
     assert '$ submit' in system
     # The fork's tool instructions carry its own terminal, not `$ finished`.
     assert '$ submit' in tools.tool_instructions(sub)
+    # The seeded parent transcript is the fork's cacheable stable prefix: the mapper is told
+    # exactly how many leading messages are byte-identical across the batch.
+    assert mapper_kwargs[0]['cache_stable_prefix'] == len(ctx.current_messages)
 
 
 def test_fork_write_scope_enforced(tmp_path: Any) -> None:

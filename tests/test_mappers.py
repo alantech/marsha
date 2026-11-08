@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Generator
+from typing import Any
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -45,7 +46,7 @@ def test_chatgpt_usage_is_attributed_to_context_fallback_model() -> None:
         asyncio.run(chatgpt.retry_chat_completion({}, model='gpt-5-mini'))
 
     assert models == ['gpt-5-mini', 'gpt-5']
-    record.assert_called_once_with('gpt-5', 2, 1)
+    record.assert_called_once_with('gpt-5', 2, 1, cached_tokens=0)
 
 
 def test_chatgpt_retries_empty_completion_and_records_both_responses() -> None:
@@ -106,7 +107,8 @@ def test_claude_usage_is_attributed_to_context_fallback_model() -> None:
         asyncio.run(claude.retry_message_create({}, model='claude-sonnet-5'))
 
     assert models == ['claude-sonnet-5', 'claude-opus-5']
-    record.assert_called_once_with('claude-opus-5', 2, 1)
+    record.assert_called_once_with('claude-opus-5', 2, 1, cached_tokens=0,
+                                   cache_write_tokens=0)
 
 
 def test_claude_retries_empty_completion_and_records_both_responses() -> None:
@@ -140,6 +142,107 @@ def test_claude_retries_empty_completion_and_records_both_responses() -> None:
     assert result == 'answer'
     assert len(calls) == 2
     assert record.call_count == 2
+
+
+def test_chatgpt_records_cached_input_tokens() -> None:
+    async def create(**_query: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content='answer'), finish_reason='stop')],
+            usage=SimpleNamespace(total_tokens=1024, prompt_tokens=1024,
+                                  completion_tokens=0,
+                                  prompt_tokens_details=SimpleNamespace(
+                                      cached_tokens=512)))
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch('marsha.mappers.chatgpt.record_usage') as record:
+        asyncio.run(chatgpt.retry_chat_completion({}, model='gpt-6-luna'))
+
+    record.assert_called_once_with('gpt-6-luna', 1024, 0, cached_tokens=512)
+
+
+def test_chatgpt_mapper_accepts_cache_stable_prefix() -> None:
+    # OpenAI caches prefixes automatically; the kwarg exists for get_mapper signature parity.
+    m = chatgpt.ChatGPTMapper(system='system', cache_stable_prefix=4)
+    assert m.cache_stable_prefix == 4
+
+
+def test_claude_transform_marks_system_and_stable_prefix() -> None:
+    queries: list[dict[str, Any]] = []
+
+    class Stream:
+        async def __aenter__(self) -> Stream:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get_final_message(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                content=[SimpleNamespace(type='text', text='answer')],
+                usage=SimpleNamespace(input_tokens=2, output_tokens=1),
+                stop_reason='end_turn')
+
+    class Messages:
+        def stream(self, **query: object) -> Stream:
+            queries.append(dict(query))
+            return Stream()
+
+    client = SimpleNamespace(messages=Messages())
+    with patch.object(claude, 'get_client', return_value=client), \
+            patch('marsha.mappers.claude.record_usage'):
+        mapper = claude.ClaudeMapper(
+            system='SYS', model='claude-sonnet-5', cache_stable_prefix=2)
+        asyncio.run(mapper.run([
+            {'role': 'user', 'content': 'seed 1'},
+            {'role': 'assistant', 'content': 'seed 2'},
+            {'role': 'user', 'content': 'instruction'},
+        ]))
+
+    assert len(queries) == 1
+    q = queries[0]
+    # The system prompt always carries a breakpoint (it is stable for this mapper).
+    assert q['system'] == [{
+        'type': 'text', 'text': 'SYS', 'cache_control': {'type': 'ephemeral'}}]
+    # The breakpoint lands on the LAST message of the declared stable prefix; later
+    # messages keep their plain string content.
+    messages = q['messages']
+    assert messages[0]['content'] == 'seed 1'
+    assert messages[1]['content'] == [{
+        'type': 'text', 'text': 'seed 2', 'cache_control': {'type': 'ephemeral'}}]
+    assert messages[2]['content'] == 'instruction'
+
+
+def test_claude_records_cache_slices() -> None:
+    class Stream:
+        async def __aenter__(self) -> Stream:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get_final_message(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                content=[SimpleNamespace(type='text', text='answer')],
+                usage=SimpleNamespace(
+                    input_tokens=100, output_tokens=10,
+                    cache_read_input_tokens=400, cache_creation_input_tokens=300),
+                stop_reason='end_turn')
+
+    class Messages:
+        def stream(self, **_query: object) -> Stream:
+            return Stream()
+
+    client = SimpleNamespace(messages=Messages())
+    with patch.object(claude, 'get_client', return_value=client), \
+            patch('marsha.mappers.claude.record_usage') as record:
+        asyncio.run(claude.retry_message_create({}, model='claude-sonnet-5'))
+
+    # True input total = base + reads + writes; the slices are broken out for pricing.
+    record.assert_called_once_with('claude-sonnet-5', 800, 10, cached_tokens=400,
+                                   cache_write_tokens=300)
 
 
 def test_chatgpt_mapper_stops_after_request_crosses_price_cap() -> None:

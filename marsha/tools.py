@@ -3007,9 +3007,14 @@ async def fork_tool(args: list[str],
     # message dicts: compaction inside the fork must not mutate the parent's messages.
     prefix = [dict(m) for m in (ctx.current_messages or [])[:ctx.current_fork_point]]
     sub_history = prefix
+    # The seeded transcript is a byte-identical prefix for every fork in this batch (same
+    # fork point, same system prompt; only the instruction differs), so the provider's
+    # prompt cache serves it once and the siblings read it at the discounted cache price.
+    # On Anthropic the last seeded message carries the cache breakpoint; OpenAI needs no
+    # marker (prefix caching is automatic) and the kwarg is accepted but unused there.
     mapper = get_mapper(system, n_results=1, model=ctx.model,
                         label=f'fork:{os.path.basename(claims[0])}',
-                        reasoning_effort='high')
+                        reasoning_effort='high', cache_stable_prefix=len(sub_history))
     # The batch's share of the implementor's round budget: N forks divvy the budget N ways
     # (a directly-called fork is a batch of one and gets the whole budget).
     fork_max_rounds = max(1, IMPL_MAX_TOOL_ROUNDS // max(ctx.fork_batch_size, 1))
