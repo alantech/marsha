@@ -1408,6 +1408,28 @@ def test_critic_gate_refutes_and_noobjections(repo: Any) -> None:
     assert quiet.calls == 1
 
 
+def test_parse_refutations_maps_critic_lines() -> None:
+    # The critic's report is NO OBJECTIONS or one "[Name-Label] - <sentence>" line per
+    # refuted finding; parse it into a finding-ID -> refutation map. Malformed lines are
+    # ignored: a parse failure must never refute a finding.
+    assert review.parse_refutations('') == {}
+    assert review.parse_refutations('NO OBJECTIONS') == {}
+    assert review.parse_refutations(
+        '[Cleo-A12] - the prompt includes the CLI rules at typescript.py:1500') == {
+            'Cleo-A12': 'the prompt includes the CLI rules at typescript.py:1500'}
+    out = review.parse_refutations(
+        '[Cleo-A12] - the prompt includes the CLI rules at typescript.py:1500\n'
+        '[Rosa-A17] - the existing helper also uses mkdtemp without cleanup\n'
+        'Everything else stands.')
+    assert out == {
+        'Cleo-A12': 'the prompt includes the CLI rules at typescript.py:1500',
+        'Rosa-A17': 'the existing helper also uses mkdtemp without cleanup',
+    }
+    # A line without an exact [Name-Label] is prose, not a refutation.
+    assert review.parse_refutations('CleoA12 is wrong because the code says so') == {}
+    assert review.parse_refutations('[Cleo A12] - a space in the label') == {}
+
+
 def test_critic_gate_in_working_tree_mode_targets_staged_code(repo: Any) -> None:
     class Mapper:
         n_results = 1
@@ -2107,6 +2129,67 @@ def test_per_persona_critique_failed_revision_drops_finding(repo: Any) -> None:
             [('Sage', 'body', 1)], findings, 'msg', 'm', 'main', 'main', '',
             ctx, {}, None, None, False))
     assert out == []
+
+
+def test_per_persona_critique_attaches_refutation_to_defended_finding(repo: Any) -> None:
+    # A finding the reviewer re-states (defends) after a refutation carries the critic's
+    # refutation, so the review loop can close a thread the critic refutes two cycles in
+    # a row.
+    finding: Finding = {
+        'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+        'location': 'a.txt:2', 'desc': 'phantomThing is undefined',
+        'support': '',
+        'evidence': [('$ git show HEAD:a.txt', 'one')],
+    }
+    findings: list[Finding] = [finding]
+
+    async def fake_critic(findings: Any, tool_ctx: Any, model: Any, base_name: Any,
+                          base_ref: Any, **k: Any) -> Any:
+        return '[Sage-A1] - phantomThing is defined at a.txt:3'
+
+    async def fake_panel(reviewers: Any, message: Any, model: Any, stage: Any, **k: Any) -> Any:
+        # The reviewer defends: it re-submits the finding under its own label.
+        return [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:3',
+                 'desc': 'defended finding', 'support': '', 'evidence': []}]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'critic_gate', new=fake_critic), \
+         patch.object(review, 'run_personas', new=fake_panel):
+        out = asyncio.run(review._per_persona_critique(
+            [('Sage', 'body', 1)], findings, 'msg', 'm', 'main', 'main', '',
+            ctx, {}, None, None, False))
+    assert [f['desc'] for f in out] == ['defended finding']
+    assert out[0]['refutation'] == 'phantomThing is defined at a.txt:3'
+
+
+def test_per_persona_critique_no_refutation_key_without_defense(repo: Any) -> None:
+    # The refutation attaches only to a finding that keeps its exact [Name-Label]: a finding
+    # the reviewer rewords (new label) or never refuted carries no refutation.
+    findings: list[Finding] = [
+        {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+         'desc': 'phantomThing is undefined', 'support': '', 'evidence': []},
+        {'name': 'Sage', 'label': 'B1', 'severity': 'MINOR', 'location': 'a.txt:9',
+         'desc': 'unrefuted finding', 'support': '', 'evidence': []}]
+
+    async def fake_critic(findings: Any, tool_ctx: Any, model: Any, base_name: Any,
+                          base_ref: Any, **k: Any) -> Any:
+        return '[Sage-A1] - phantomThing is defined at a.txt:3'
+
+    async def fake_panel(reviewers: Any, message: Any, model: Any, stage: Any, **k: Any) -> Any:
+        # A1 is reworded into a new finding (new label); B1 is kept as-is.
+        return [{'name': 'Sage', 'label': 'C1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+                 'desc': 'reworded finding', 'support': '', 'evidence': []},
+                {'name': 'Sage', 'label': 'B1', 'severity': 'MINOR', 'location': 'a.txt:9',
+                 'desc': 'unrefuted finding', 'support': '', 'evidence': []}]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'critic_gate', new=fake_critic), \
+         patch.object(review, 'run_personas', new=fake_panel):
+        out = asyncio.run(review._per_persona_critique(
+            [('Sage', 'body', 1)], findings, 'msg', 'm', 'main', 'main', '',
+            ctx, {}, None, None, False))
+    assert [f['desc'] for f in out] == ['reworded finding', 'unrefuted finding']
+    assert all('refutation' not in f for f in out)
 
 
 def test_per_persona_revision_requires_complete_panel_when_requested(repo: Any) -> None:

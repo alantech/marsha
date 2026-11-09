@@ -356,9 +356,19 @@ def _reviewer_history_block(
                 status = ('re-raised in a later cycle, still contested'
                           if key in later_ids
                           else 'not re-raised, settled')
-                lines.append(
-                    f'  Disposition: rejected by the implementor ({status}) — '
-                    f'"{rejections[key]}"')
+                reason = rejections[key]
+                if reason.startswith('Closed by the review harness:'):
+                    # A harness closure, not an implementor rejection: the finding never reached
+                    # the implementor. The reviewer must see that, or it reads the disposition as
+                    # implementor push-back to defend against and re-raises the closed thread.
+                    lines.append(
+                        f'  Disposition: {reason} ({status}) — it never reached the implementor; '
+                        'do not re-raise it unless you can re-ground it in code or sources the '
+                        'critic has not already seen')
+                else:
+                    lines.append(
+                        f'  Disposition: rejected by the implementor ({status}) — '
+                        f'"{reason}"')
             else:
                 lines.append('  Disposition: addressed by the implementor')
     return '\n'.join(lines)
@@ -735,10 +745,31 @@ def _validation_summary(checks: list[ValidationCheck], safe: bool,
     return summary
 
 
+def _closed_findings_block(findings: list[Finding]) -> str:
+    # Findings the critic refuted two cycles in a row: the harness closed them, and they must
+    # not be implemented. The implementor sees each one with the critic's refutation, so it
+    # stops patching a target the review side has already dismissed instead of treating the
+    # missing todo item as a silent skip.
+    lines: list[str] = []
+    for f in findings:
+        location = f' {f["location"]}' if f['location'] else ''
+        lines.append(
+            f"- [{f['name']}-{f['label']}] {f['severity']}{location} - {f['desc'].strip()}")
+        refutation = str(f.get('refutation', '')).strip()
+        if refutation:
+            lines.append(
+                f'  Closed because the critic refuted it two cycles in a row: {refutation}')
+    lines.append(
+        'Do not implement changes for these closed findings; they are not on your todo list. '
+        'They will not be raised again while the critic keeps refuting them.')
+    return '\n'.join(lines)
+
+
 def _cycle_fix_request(findings: list[Finding], checks: list[ValidationCheck],
                        base_name: str, safe: bool, cycle: int,
                        meta_summary: str = '',
-                       todo_items: str = '') -> str:
+                       todo_items: str = '',
+                       closed_findings: list[Finding] | None = None) -> str:
     request = _address_findings_request(findings, base_name, safe=safe)
     parts = [
         f'## CI checkpoint {cycle}: review/validation remains open\n'
@@ -749,6 +780,11 @@ def _cycle_fix_request(findings: list[Finding], checks: list[ValidationCheck],
         '# CI validation results for this checkpoint\n\n'
         + tools.wrap_untrusted('validation-results', _validation_report(checks)),
     ]
+    if closed_findings:
+        parts.append(
+            '# Findings closed by the review harness this cycle\n\n'
+            + tools.wrap_untrusted('closed-findings',
+                                   _closed_findings_block(closed_findings)))
     if meta_summary:
         parts.append('# Validation meta-review context (untrusted review data)\n\n'
                      + tools.wrap_untrusted('validation-meta-review', meta_summary))
@@ -1102,6 +1138,12 @@ async def _run_review_loop(
     conversations. Validation-only mode (zero cycles) still runs and repairs validation failures.
     """
     previous: list[Finding] = []
+    # The critic's refutations from the previous cycle, keyed by finding ID. A finding the
+    # critic refutes in two consecutive cycles is closed by the harness: the panel re-asserts
+    # it and the critic refutes it again, so the thread is not converging, and it is dropped
+    # from the actionable set (it no longer reaches the implementor or the meta-reviewer). A
+    # cycle in which the finding is not refuted — or not raised at all — resets the count.
+    refuted_last_cycle: dict[str, str] = {}
     # The past review cycles, for each re-reviewing reviewer: (that cycle's panel findings, the
     # implementor's rejections recorded while repairing it, keyed by finding ID). Trimmed to
     # REVIEW_HISTORY_CYCLES so a reviewer sees the past couple of cycles — not the full history.
@@ -1220,6 +1262,21 @@ async def _run_review_loop(
             constraints=constraints, validation_report=_validation_report(
                 checks),
             review_history=list(review_history), no_network=safe)
+        # Close the threads the critic refutes two cycles in a row. A closed finding is dropped
+        # from the actionable set — no todo item, no meta-reviewer input — but it stays in this
+        # cycle's reviewer history with its closure reason, so the reviewer that raised it sees
+        # why it was closed.
+        refuted_this_cycle = {finding_id(f): str(f['refutation']).strip()
+                              for f in panel_findings if f.get('refutation')}
+        closed_this_cycle = [f for f in panel_findings
+                             if finding_id(f) in refuted_this_cycle
+                             and finding_id(f) in refuted_last_cycle]
+        closed_ids = {finding_id(f) for f in closed_this_cycle}
+        refuted_last_cycle = refuted_this_cycle
+        if closed_ids:
+            log('diff: closed finding thread(s) refuted two cycles in a row: '
+                + ', '.join(sorted(closed_ids)))
+        panel_findings = [f for f in panel_findings if finding_id(f) not in closed_ids]
         current = dedup_findings(panel_findings + _validation_findings(checks))
         if not previous:
             meta = ValidationMetaResult(
@@ -1251,6 +1308,10 @@ async def _run_review_loop(
                 resolved_ids.add(key)
         active = _merge_findings_by_id(
             meta.open_prior + current + meta.coverage_gaps)
+        # The closure outranks the meta-reviewer: a thread the critic refutes two cycles in a
+        # row stays closed even if the meta-reviewer still marks it open.
+        if closed_ids:
+            active = [f for f in active if finding_id(f) not in closed_ids]
         _sync_todo_findings(
             impl_ctx, panel_findings + meta.coverage_gaps, checks, active)
         if not active and _validation_passed(checks, safe, validation_allowed):
@@ -1273,7 +1334,8 @@ async def _run_review_loop(
                 impl_ctx,
                 _cycle_fix_request(active, checks, base_name, safe, cycle,
                                    meta.summary,
-                                   tools.format_todo_list(impl_ctx)),
+                                   tools.format_todo_list(impl_ctx),
+                                   closed_findings=closed_this_cycle),
                 model, max_failures, debug, history=implementor_history)
         except tools.ToolFailureLimitExceeded:
             raise
@@ -1286,12 +1348,19 @@ async def _run_review_loop(
         # implementor's disposition of each — a rejected item keeps its reason; everything else
         # was addressed. A rejected finding the next cycle does not re-raise is settled (the
         # history block marks it as such); one that is re-raised stays contested, and its todo
-        # item reopens with the rejection visible to the implementor.
+        # item reopens with the rejection visible to the implementor. A closed finding is kept
+        # in the cycle's findings with its closure as the disposition, so the reviewer that
+        # raised it sees it was closed (and why), not merely that it vanished.
+        closed_rejections = {
+            finding_id(f): ('Closed by the review harness: refuted two cycles in a row — '
+                            f'{str(f.get("refutation", "")).strip()}')
+            for f in closed_this_cycle}
         review_history.append((
-            list(panel_findings),
+            list(panel_findings) + list(closed_this_cycle),
             {item.key: item.rejection_reason for item in impl_ctx.todo_items
              if item.key is not None and item.source == 'review' and item.rejected
-             and rejected_before.get(item.key) != item.rejection_reason}))
+             and rejected_before.get(item.key) != item.rejection_reason}
+            | closed_rejections))
         del review_history[:-REVIEW_HISTORY_CYCLES]
         previous = active
     return False, previous, []

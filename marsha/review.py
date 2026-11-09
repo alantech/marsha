@@ -619,6 +619,25 @@ Use each finding's exact [Name-Label]. Do not restate a reviewer's name, do not 
 findings, do not restate agreement, and write no prose outside those lines.
 '''
 
+# One line of the critic's report: "[Name-Label] - <one sentence>".
+_CRITIC_REFUTATION_RE = re.compile(r'^\s*\[([A-Za-z]+-[A-Za-z]+\d*)\]\s*-\s*(.+?)\s*$')
+
+
+def parse_refutations(text: str) -> dict[str, str]:
+    """Parse the critic's report into {finding ID: refutation sentence}.
+
+    The report is either NO OBJECTIONS (nothing matches, so {}) or one line per refuted
+    finding. Malformed lines are ignored: a parse failure must never refute a finding on
+    the model's say-so alone.
+    """
+    out: dict[str, str] = {}
+    for line in (text or '').splitlines():
+        m = _CRITIC_REFUTATION_RE.match(line)
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
 # The archivist's output contract. The persona (Ada) carries the role, the method, and the
 # conservative standard (clear only on git-verified ground); this fixes only the machine-readable
 # form of her verdicts. She reports one verdict per open thread, nothing else.
@@ -2227,9 +2246,15 @@ async def _per_persona_critique(reviewers: list[tuple[str, str, int]],
         # evidence gate still grounds it.
         base_evidence = list(group[0].get('evidence') or [])
         base_sources = list(group[0].get('sources') or [])
+        # A finding the reviewer re-states (defends) carries the critic's refutation, so the
+        # review loop can close a thread the critic refutes two cycles in a row.
+        refutations = parse_refutations(refutation)
         for f in revised:
             f['evidence'] = list(f.get('evidence') or []) + base_evidence
             f['sources'] = list(f.get('sources') or []) + base_sources
+            fid = f"{f.get('name', '')}-{f.get('label', '')}"
+            if fid in refutations:
+                f['refutation'] = refutations[fid]
         return revised
     results = await asyncio.gather(*(handle(n, g) for n, g in by_reviewer.items()))
     return [f for sub in results for f in sub]

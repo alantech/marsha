@@ -547,6 +547,35 @@ def test_cycle_fix_request_carries_findings_and_validation_evidence() -> None:
     assert 'focused regression test' in request
 
 
+def test_cycle_fix_request_shows_closed_findings() -> None:
+    # Findings the critic refuted two cycles in a row are shown to the implementor as
+    # closed (with the critic's refutation), separately from the findings it should fix.
+    finding: Finding = {
+        'name': 'n', 'label': 'A1', 'severity': 'MAJOR',
+        'location': 'a.py:1', 'desc': 'fix this',
+        'support': 'The new branch returns before the write.',
+    }
+    closed: Finding = {
+        'name': 'Sage', 'label': 'A2', 'severity': 'MAJOR',
+        'location': 'b.py:4', 'desc': 'the aliased Result bypasses error handling',
+        'support': '',
+        'refutation': 'the alias is a plain type alias at b.py:2',
+    }
+    from marsha.diff_validation import ValidationCheck
+    request = diff._cycle_fix_request(
+        [finding], [ValidationCheck('pytest -q', 'passed', 'ok')],
+        'main', False, 2, closed_findings=[closed])
+    assert '[A1] MAJOR' in request
+    assert 'closed by the review harness' in request
+    assert '[Sage-A2] MAJOR b.py:4 - the aliased Result bypasses error handling' in request
+    assert 'the alias is a plain type alias at b.py:2' in request
+    assert 'Do not implement changes for these closed findings' in request
+    # Without closed findings the section is absent.
+    plain = diff._cycle_fix_request(
+        [finding], [ValidationCheck('pytest -q', 'passed', 'ok')], 'main', False, 2)
+    assert 'closed by the review harness' not in plain
+
+
 def test_run_diff_design_gate_not_locked(tmp_path: Any, capsys: Any) -> None:
     # An unlocked spec stops before any branch is created and before the implementor runs.
     p = str(tmp_path)
@@ -660,6 +689,168 @@ def test_review_loop_repeats_panel_and_sends_prior_findings_to_meta() -> None:
     assert len(review_todos) == 1 and review_todos[0].completed
 
 
+def _refuted_sage_finding() -> Finding:
+    return {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+            'location': 'src/core.py:10',
+            'desc': 'the aliased Result bypasses error handling', 'support': '',
+            'refutation': 'the alias is a plain type alias at src/core.py:4'}
+
+
+def _plain_sage_finding() -> Finding:
+    return {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+            'location': 'src/core.py:10',
+            'desc': 'the aliased Result bypasses error handling', 'support': ''}
+
+
+def test_review_loop_closes_finding_refuted_two_consecutive_cycles() -> None:
+    # A finding the critic refutes in two consecutive cycles is closed by the harness: the
+    # first refutation leaves it open for one repair attempt, and the second closes the
+    # thread, so it never reaches the implementor again and the loop can finish.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    panel = AsyncMock(side_effect=[[_refuted_sage_finding()], [_refuted_sage_finding()]])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        repair_requests.append(request)
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 3))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 2
+    assert len(repair_requests) == 1  # only cycle 1 repaired; cycle 2 closed and finished
+    assert 'the aliased Result bypasses error handling' in repair_requests[0]
+    assert 'closed by the review harness' not in repair_requests[0]
+    # The closed finding's todo item was reconciled away, not left pending.
+    review_todos = [item for item in ctx.todo_items if item.source == 'review']
+    assert all(item.completed for item in review_todos)
+
+
+def test_review_loop_closure_tells_implementor_and_reviewer() -> None:
+    # A finding closed by the harness is shown to the implementor as closed (with the
+    # critic's refutation), not as actionable, and the reviewer's next pass sees it in its
+    # history with the closure reason.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    def open_finding() -> Finding:
+        return {'name': 'Cleo', 'label': 'B1', 'severity': 'MAJOR',
+                'location': 'src/other.py:7', 'desc': 'a still-open finding', 'support': ''}
+
+    panel = AsyncMock(side_effect=[
+        [_refuted_sage_finding()],
+        [_refuted_sage_finding(), open_finding()],
+        []])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        repair_requests.append(request)
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 3))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 3
+    assert len(repair_requests) == 2
+    # Cycle 1: the first refutation leaves the finding open and actionable.
+    assert 'the aliased Result bypasses error handling' in repair_requests[0]
+    assert 'closed by the review harness' not in repair_requests[0]
+    # Cycle 2: the finding is closed — the implementor is told why and told not to work it,
+    # and only the still-open finding is actionable.
+    assert 'closed by the review harness' in repair_requests[1]
+    assert 'the alias is a plain type alias at src/core.py:4' in repair_requests[1]
+    assert 'Do not implement changes for these closed findings' in repair_requests[1]
+    actionable = repair_requests[1].split(
+        '[tool:ci-review-findings]')[1].split('[/tool:ci-review-findings]')[0]
+    assert 'a still-open finding' in actionable
+    assert 'the aliased Result bypasses error handling' not in actionable
+    # The reviewer's next pass sees the closure in its history, with the reason.
+    history = panel.await_args_list[2].kwargs['review_history']
+    cycle2_findings, cycle2_rejections = history[1]
+    assert any(f.get('name') == 'Sage' and f.get('label') == 'A1'
+               for f in cycle2_findings)
+    assert cycle2_rejections['Sage-A1'].startswith('Closed by the review harness:')
+    assert 'refuted two cycles in a row' in cycle2_rejections['Sage-A1']
+
+
+def test_review_loop_refutation_count_resets_when_not_consecutive() -> None:
+    # Refutations only close a thread when they are consecutive: a cycle in which the critic
+    # does not refute the finding resets the count, so two refutations a cycle apart leave
+    # the finding open until two back-to-back refutations finally close it.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    panel = AsyncMock(side_effect=[
+        [_refuted_sage_finding()],
+        [_plain_sage_finding()],
+        [_refuted_sage_finding()],
+        [_refuted_sage_finding()]])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        repair_requests.append(request)
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 4))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 4
+    assert len(repair_requests) == 3  # cycles 1-3 stayed open; cycle 4 closed and finished
+    for request in repair_requests:
+        assert 'closed by the review harness' not in request
+        assert 'the aliased Result bypasses error handling' in request
+
+
 def test_reviewer_history_block_shows_state_and_dispositions() -> None:
     # Each reviewer sees its own prior findings from the past couple of cycles, with the
     # implementor's disposition of each: addressed, or rejected with the recorded reason. A
@@ -685,6 +876,26 @@ def test_reviewer_history_block_shows_state_and_dispositions() -> None:
         [([b2], {'Rosa-B2': 'the spec requires this behavior'}), ([b2], {})])
     assert ('rejected by the implementor (re-raised in a later cycle, '
             'still contested) — "the spec requires this behavior"') in contested
+
+
+def test_reviewer_history_block_shows_harness_closure() -> None:
+    # A harness closure renders differently from an implementor rejection: the reviewer
+    # sees that the finding never reached the implementor, with the closure reason.
+    f: Finding = {'name': 'Cleo', 'label': 'A12', 'severity': 'MAJOR',
+                  'location': 'b.py:9', 'desc': 'the prompt omits the CLI contract'}
+    closure = ('Closed by the review harness: refuted two cycles in a row — '
+               'the prompt includes the CLI rules at b.py:2')
+    block = diff._reviewer_history_block(
+        [([f], {'Cleo-A12': closure})])
+    assert 'Closed by the review harness: refuted two cycles in a row' in block
+    assert 'the prompt includes the CLI rules at b.py:2' in block
+    assert 'never reached the implementor' in block
+    assert 'rejected by the implementor' not in block
+    # An implementor rejection still renders as a rejection.
+    block2 = diff._reviewer_history_block(
+        [([f], {'Cleo-A12': 'out of scope for this change'})])
+    assert 'rejected by the implementor' in block2
+    assert 'never reached the implementor' not in block2
 
 
 def test_review_gate_history_block_is_scoped_to_each_reviewer(tmp_path: Any) -> None:
