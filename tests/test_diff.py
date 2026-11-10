@@ -1789,3 +1789,392 @@ def test_zero_review_cycles_still_validates_before_commit(tmp_path: Any, capsys:
     output = capsys.readouterr().out
     assert 'pytest -q' in output
     assert _git_out(p, 'branch', '--show-current') == 'marsha/spec'
+
+
+# --- thread identity, adjudication, consolidation (review-loop convergence) ---
+
+
+def test_thread_identity_matches_across_label_and_line_churn() -> None:
+    # Closure and adjudication track a re-raised concern by (reviewer, file, description
+    # similarity), so positional label churn and line drift do not defeat the tracking.
+    a: Finding = {'name': 'Rosa', 'label': 'A1', 'severity': 'MAJOR',
+                  'location': 'a.py:10',
+                  'desc': 'the http response body size is unbounded and can overflow memory'}
+    b: Finding = {'name': 'Rosa', 'label': 'C3', 'severity': 'MINOR',
+                  'location': 'a.py:42',
+                  'desc': 'the http response body size bound is missing, allowing '
+                          'unbounded memory growth'}
+    other_reviewer: Finding = {**b, 'name': 'Kit'}
+    other_file: Finding = {**b, 'location': 'b.py:42'}
+    other_topic: Finding = {
+        **b, 'desc': ('the cache eviction policy drops entries while they are still '
+                      'referenced')}
+    assert diff._same_thread(a, b)
+    assert not diff._same_thread(a, other_reviewer)
+    assert not diff._same_thread(a, other_file)
+    assert not diff._same_thread(a, other_topic)
+    assert diff._file_path('a.py:10') == 'a.py'
+    assert diff._file_path('a.py') == 'a.py'
+    assert diff._file_path('') == ''
+
+
+def test_prior_rejection_detects_re_raised_rejected_thread() -> None:
+    rejected: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                         'location': 'src/core.py:10',
+                         'desc': 'the aliased Result bypasses error handling'}
+    re_raised: Finding = {'name': 'Sage', 'label': 'C3', 'severity': 'MAJOR',
+                          'location': 'src/core.py:42',
+                          'desc': 'the aliased Result type still bypasses error handling'}
+    reason = 'the spec does not require this'
+    history = [([rejected], {'Sage-A1': reason})]
+    prior = diff._prior_rejection(history, re_raised)
+    assert prior is not None and prior[0] is rejected and prior[1] == reason
+    # No rejection on record: not a re-raise of a rejected thread.
+    assert diff._prior_rejection([([rejected], {})], re_raised) is None
+    # A different thread: not a re-raise of the rejected one.
+    other: Finding = {'name': 'Sage', 'label': 'D4', 'severity': 'MAJOR',
+                      'location': 'src/core.py:42',
+                      'desc': 'the retry loop never backs off between attempts'}
+    assert diff._prior_rejection(history, other) is None
+
+
+def test_review_loop_closure_survives_label_churn() -> None:
+    # The two-cycle refutation closure keys on thread identity, not the churning
+    # [Name-Label]: the panel re-asserts the thread under a NEW label in the second
+    # cycle, and the harness still closes it.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    refuted_first: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                              'location': 'src/core.py:10',
+                              'desc': 'the aliased Result bypasses error handling',
+                              'support': '',
+                              'refutation': 'the alias is a plain type alias at src/core.py:4'}
+    refuted_re_raised: Finding = {**refuted_first, 'label': 'C3'}
+    panel = AsyncMock(side_effect=[[refuted_first], [refuted_re_raised]])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *a: Any,
+                               **k: Any) -> str:
+        repair_requests.append(request)
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 3))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 2
+    assert len(repair_requests) == 1  # cycle 2 closed the thread and finished
+
+
+def test_review_loop_adjudicates_re_raised_rejected_finding_once() -> None:
+    # A finding the implementor rejected that the panel re-raises in a later cycle is
+    # escalated ONCE to the spec-authority adjudicator. A MANDATE keeps it actionable as a
+    # binding (do-not-reject) finding, and the verdict is final: a further re-raise is
+    # not re-adjudicated, and the finding stays open to the cycle cap.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    def sage(label: str) -> Finding:
+        return {'name': 'Sage', 'label': label, 'severity': 'MAJOR',
+                'location': 'src/core.py:10',
+                'desc': 'the aliased Result bypasses error handling', 'support': ''}
+
+    panel = AsyncMock(side_effect=[[sage('A1')], [sage('C3')], [sage('D4')]])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    adjudicator = AsyncMock(
+        return_value=('mandate', 'the spec requires the check in section 2'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *a: Any,
+                               **k: Any) -> str:
+        repair_requests.append(request)
+        for item in ctx.todo_items:
+            if (item.source == 'review' and not item.completed
+                    and 'the aliased Result bypasses error handling' in item.text):
+                if len(repair_requests) == 1:
+                    # Cycle 1: the implementor rejects the finding (the run-58 stalemate).
+                    tools.reject_todo_item(ctx, item.id, 'the spec does not require this')
+                    continue
+                item.completed = True  # later cycles: the mandate is binding, it is fixed
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated), \
+         patch.object(diff, 'adjudicate_rejected_finding', new=adjudicator):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 3))
+
+    # Escalated once, even though the panel re-raised the thread in cycles 2 and 3.
+    assert adjudicator.await_count == 1
+    assert adjudicator.await_args is not None
+    assert adjudicator.await_args.args[0] == 'spec'
+    assert adjudicator.await_args.args[2] == 'the spec does not require this'
+    # The loop does not converge: the mandated finding stays open to the cycle cap.
+    assert not clean and len(remaining) == 1 and remaining[0]['name'] == 'Sage'
+    assert final_checks == checks
+    # Cycle 1 repaired the finding as an ordinary finding (no adjudication yet).
+    assert 'the aliased Result bypasses error handling' in repair_requests[0]
+    assert '[tool:mandated-findings]' not in repair_requests[0]
+    # Cycles 2-3 carry it in the binding mandated block only — not as a rejectable
+    # ordinary finding.
+    for request in repair_requests[1:]:
+        mandated = (request.split('[tool:mandated-findings]')[1]
+                    .split('[/tool:mandated-findings]')[0])
+        assert 'the aliased Result bypasses error handling' in mandated
+        assert 'MUST fix' in mandated
+        assert '[tool:ci-review-findings]' not in request
+
+
+def test_review_loop_adjudication_close_drops_re_raised_thread() -> None:
+    # A CLOSE verdict drops the re-raised thread: the finding never becomes actionable,
+    # the closure reason reaches the reviewer's next history, and the loop can finish
+    # clean on the still-open findings.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    def sage(label: str) -> Finding:
+        return {'name': 'Sage', 'label': label, 'severity': 'MAJOR',
+                'location': 'src/core.py:10',
+                'desc': 'the aliased Result bypasses error handling', 'support': ''}
+
+    def cleo() -> Finding:
+        return {'name': 'Cleo', 'label': 'A1', 'severity': 'MAJOR',
+                'location': 'src/other.py:7', 'desc': 'a still-open finding',
+                'support': ''}
+
+    panel = AsyncMock(side_effect=[
+        [sage('A1'), cleo()],
+        [sage('C3'), cleo()],
+        [cleo()],
+        []])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    adjudicator = AsyncMock(
+        return_value=('close', 'the spec streams bodies unbounded'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *a: Any,
+                               **k: Any) -> str:
+        repair_requests.append(request)
+        for item in ctx.todo_items:
+            if (item.source == 'review' and not item.completed
+                    and 'the aliased Result bypasses error handling' in item.text
+                    and len(repair_requests) == 1):
+                tools.reject_todo_item(ctx, item.id, 'the spec does not require this')
+                continue
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated), \
+         patch.object(diff, 'adjudicate_rejected_finding', new=adjudicator):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 4))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 4
+    assert adjudicator.await_count == 1
+    # Cycle 1: both findings are actionable, nothing is closed yet.
+    assert 'the aliased Result bypasses error handling' in repair_requests[0]
+    assert 'a still-open finding' in repair_requests[0]
+    assert 'closed by the review harness' not in repair_requests[0]
+    # Cycle 2: the re-raised thread is closed by adjudication; only Cleo is actionable,
+    # and the closure appears in the closed-findings section with its reason.
+    assert 'a still-open finding' in repair_requests[1]
+    ordinary = (repair_requests[1].split('[tool:ci-review-findings]')[1]
+                .split('[/tool:ci-review-findings]')[0])
+    assert 'the aliased Result bypasses error handling' not in ordinary
+    closed = (repair_requests[1].split('[tool:closed-findings]')[1]
+              .split('[/tool:closed-findings]')[0])
+    assert 'the aliased Result bypasses error handling' in closed
+    # The reviewer's next pass sees the closure in its history, with the reason.
+    history = panel.await_args_list[2].kwargs['review_history']
+    cycle2_findings, cycle2_rejections = history[1]
+    assert any(f.get('name') == 'Sage' and f.get('label') == 'C3'
+               for f in cycle2_findings)
+    assert cycle2_rejections['Sage-C3'].startswith('Closed by the review harness:')
+    assert 'spec adjudication upheld the rejection' in cycle2_rejections['Sage-C3']
+    assert 'the spec streams bodies unbounded' in cycle2_rejections['Sage-C3']
+
+
+def test_reviewer_history_block_shows_critic_refutation() -> None:
+    # A finding the critic refuted (and the implementor did not reject) shows the
+    # refutation to the raising reviewer, so it does not silently re-raise a thread the
+    # critic already refuted.
+    f: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                  'location': 'src/core.py:10',
+                  'desc': 'the aliased Result bypasses error handling',
+                  'refutation': 'the alias is a plain type alias at src/core.py:4'}
+    block = diff._reviewer_history_block([([f], {})])
+    assert 'addressed by the implementor' in block
+    assert 'the critic refuted this finding' in block
+    assert 'the alias is a plain type alias at src/core.py:4' in block
+    # A rejected finding keeps its rejection disposition; the refutation is not shown.
+    block2 = diff._reviewer_history_block([([f], {'Sage-A1': 'out of scope'})])
+    assert 'rejected by the implementor' in block2
+    assert 'the critic refuted this finding' not in block2
+
+
+def test_impl_consolidate_prompt_merges_root_causes_and_preserves_labels() -> None:
+    from marsha.llm import _IMPL_CONSOLIDATE_PROMPT
+    prompt = _IMPL_CONSOLIDATE_PROMPT
+    assert 'SAME root cause' in prompt
+    assert 'regardless of severity' in prompt
+    assert "preserve each kept finding's [Name-Label]" in prompt
+
+
+def test_consolidate_panel_findings_is_best_effort() -> None:
+    # A failed or non-shrinking consolidation pass returns the input unchanged; a
+    # shrinking pass returns the merged list; a single finding skips the LLM call.
+    from marsha.llm import _IMPL_CONSOLIDATE_PROMPT
+    a: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                  'location': 'a.py:1', 'desc': 'x one'}
+    b: Finding = {'name': 'Rosa', 'label': 'A1', 'severity': 'MAJOR',
+                  'location': 'a.py:2', 'desc': 'x two'}
+    with patch.object(diff, 'consolidate_findings',
+                      new=AsyncMock(side_effect=Exception('down'))):
+        assert asyncio.run(diff._consolidate_panel_findings([a, b], 'test-model')) \
+            == [a, b]
+    with patch.object(diff, 'consolidate_findings',
+                      new=AsyncMock(return_value=[a, b])) as cf:
+        assert asyncio.run(diff._consolidate_panel_findings([a, b], 'test-model')) \
+            == [a, b]
+        assert cf.await_args is not None
+        assert cf.await_args.kwargs['prompt'] is _IMPL_CONSOLIDATE_PROMPT
+    merged: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                       'location': 'a.py:1', 'desc': 'x merged'}
+    with patch.object(diff, 'consolidate_findings',
+                      new=AsyncMock(return_value=[merged])):
+        assert asyncio.run(diff._consolidate_panel_findings([a, b], 'test-model')) \
+            == [merged]
+    assert asyncio.run(diff._consolidate_panel_findings([a], 'test-model')) == [a]
+
+
+def test_implementor_reasoning_defaults_to_max_and_accepts_override() -> None:
+    ctx = tools.ToolContext(phase='implement')
+    with patch.object(diff, 'get_mapper') as gm, \
+         patch.object(tools, 'run_with_tools', new=AsyncMock(return_value='done')):
+        assert asyncio.run(diff._run_implementor(
+            ctx, 'do it', 'test-model', 5, False)) == 'done'
+        assert gm.call_args.kwargs['model'] == 'test-model'
+        assert gm.call_args.kwargs['reasoning_effort'] == 'max'
+        asyncio.run(diff._run_implementor(
+            ctx, 'do it', 'test-model', 5, False, reasoning_effort='low'))
+        assert gm.call_args.kwargs['reasoning_effort'] == 'low'
+
+
+def test_review_loop_threads_per_role_models_and_reasoning() -> None:
+    # The repair implementor runs on the impl model with the impl reasoning; the review
+    # gate and the meta-reviewer run on the review model with the review reasoning.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    finding: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                        'location': 'a.py:1', 'desc': 'fix this', 'support': ''}
+    panel = AsyncMock(side_effect=[[finding], []])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    impl_calls: list[tuple[str, str | None]] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, model: str,
+                               max_failures: int, debug: bool, **kwargs: Any) -> str:
+        impl_calls.append((model, kwargs.get('reasoning_effort')))
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, _ = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'review-model', 5, False, False, 'pytest -q', True, 'constraints', 2,
+            impl_model='impl-model', impl_reasoning='low',
+            review_reasoning='xhigh'))
+
+    assert clean and remaining == []
+    assert impl_calls == [('impl-model', 'low')]
+    assert panel.await_args is not None and meta.await_args is not None
+    assert panel.await_args.args[4] == 'review-model'
+    assert panel.await_args.kwargs['reasoning_effort'] == 'xhigh'
+    assert meta.await_args.args[3] == 'review-model'
+
+
+def test_review_loop_per_role_defaults_follow_role_defaults() -> None:
+    # Without per-role values the implementor inherits the loop's model and the
+    # implementor's default (maximum) reasoning; the review gate uses the review default.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    finding: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                        'location': 'a.py:1', 'desc': 'fix this', 'support': ''}
+    panel = AsyncMock(side_effect=[[finding], []])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    impl_calls: list[tuple[str, str | None]] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, model: str,
+                               max_failures: int, debug: bool, **kwargs: Any) -> str:
+        impl_calls.append((model, kwargs.get('reasoning_effort')))
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, _ = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 2))
+
+    from marsha.review import REVIEW_REASONING_EFFORT
+    assert clean and remaining == []
+    assert impl_calls == [('test-model', 'max')]
+    assert panel.await_args is not None
+    assert panel.await_args.kwargs['reasoning_effort'] == REVIEW_REASONING_EFFORT

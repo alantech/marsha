@@ -131,3 +131,93 @@ def test_meta_review_preserves_prior_finding_order() -> None:
         result = asyncio.run(run_validation_meta_review(
             prior, [], [ValidationCheck('pytest -q', 'passed')], 'test-model'))
     assert [finding['label'] for finding in result.open_prior] == ['B1', 'A1']
+
+
+# --- spec-authority adjudicator -------------------------------------------------
+
+
+def _adjudication_mapper(text: str) -> SimpleNamespace:
+    return SimpleNamespace(run=AsyncMock(return_value=text))
+
+
+def test_adjudicate_rejected_finding_mandate() -> None:
+    rejected = _finding('Sage', 'A1', 'the response body is unbounded')
+    re_raised = _finding('Sage', 'C3', 'the response body is unbounded again')
+    with patch.object(
+            diff_validation, 'get_mapper',
+            return_value=_adjudication_mapper(
+                'MANDATE - the spec requires a bounded body in section 3.')) as gm:
+        verdict, reason = asyncio.run(diff_validation.adjudicate_rejected_finding(
+            'the locked spec text', rejected, 'the spec does not require a bound',
+            re_raised, 'test-model'))
+    assert verdict == 'mandate'
+    assert reason == 'the spec requires a bounded body in section 3.'
+    assert gm.call_args.kwargs['model'] == 'test-model'
+    assert gm.call_args.kwargs['reasoning_effort'] == 'high'
+
+
+def test_adjudicate_rejected_finding_close() -> None:
+    rejected = _finding('Sage', 'A1', 'the response body is unbounded')
+    re_raised = _finding('Sage', 'C3', 'the response body is unbounded again')
+    with patch.object(
+            diff_validation, 'get_mapper',
+            return_value=_adjudication_mapper(
+                'close - the spec streams bodies and forbids any size bound.')):
+        verdict, reason = asyncio.run(diff_validation.adjudicate_rejected_finding(
+            'the locked spec text', rejected, 'the spec does not require a bound',
+            re_raised, 'test-model'))
+    assert verdict == 'close'
+    assert reason == 'the spec streams bodies and forbids any size bound.'
+
+
+def test_adjudicate_rejected_finding_skips_prose_before_the_verdict() -> None:
+    rejected = _finding('Sage', 'A1', 'the response body is unbounded')
+    re_raised = _finding('Sage', 'C3', 'the response body is unbounded again')
+    with patch.object(
+            diff_validation, 'get_mapper',
+            return_value=_adjudication_mapper(
+                'Analyzing the two positions...\n'
+                'CLOSE - the spec explicitly excludes size bounds.')):
+        verdict, reason = asyncio.run(diff_validation.adjudicate_rejected_finding(
+            'the locked spec text', rejected, 'r', re_raised, 'test-model'))
+    assert verdict == 'close'
+    assert reason == 'the spec explicitly excludes size bounds.'
+
+
+def test_adjudication_prompt_covers_spec_rejection_and_re_raise() -> None:
+    rejected = _finding('Sage', 'A1', 'the response body is unbounded')
+    re_raised = _finding('Sage', 'C3', 'the response body is unbounded again')
+    with patch.object(
+            diff_validation, 'get_mapper',
+            return_value=_adjudication_mapper('MANDATE - x')) as gm:
+        asyncio.run(diff_validation.adjudicate_rejected_finding(
+            'the locked spec text', rejected, 'the spec does not require a bound',
+            re_raised, 'test-model'))
+    prompt = gm.return_value.run.await_args.args[0]
+    assert 'the locked spec text' in prompt
+    assert 'the spec does not require a bound' in prompt
+    assert 'Sage-A1' in prompt and 'Sage-C3' in prompt
+
+
+def test_adjudicate_rejected_finding_unavailable_fails_toward_mandate() -> None:
+    rejected = _finding('Sage', 'A1', 'the response body is unbounded')
+    re_raised = _finding('Sage', 'C3', 'the response body is unbounded again')
+    with patch.object(diff_validation, 'get_mapper',
+                      side_effect=Exception('backend down')):
+        verdict, reason = asyncio.run(diff_validation.adjudicate_rejected_finding(
+            'the locked spec text', rejected, 'r', re_raised, 'test-model'))
+    assert verdict == 'mandate'
+    assert 'could not run' in reason
+
+
+def test_adjudicate_rejected_finding_unparseable_fails_toward_mandate() -> None:
+    rejected = _finding('Sage', 'A1', 'the response body is unbounded')
+    re_raised = _finding('Sage', 'C3', 'the response body is unbounded again')
+    with patch.object(
+            diff_validation, 'get_mapper',
+            return_value=_adjudication_mapper(
+                'The implementor seems right; no action is needed.')):
+        verdict, reason = asyncio.run(diff_validation.adjudicate_rejected_finding(
+            'the locked spec text', rejected, 'r', re_raised, 'test-model'))
+    assert verdict == 'mandate'
+    assert 'no recognized verdict' in reason

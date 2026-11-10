@@ -24,15 +24,19 @@ from typing import Any, Callable, cast
 
 from marsha import backends, tools
 
-from marsha.config import resolve_model
+from marsha.config import (DEFAULT_IMPL_REASONING_EFFORT, resolve_model,
+                           resolve_impl_model, resolve_review_model,
+                           resolve_impl_reasoning_effort, resolve_review_reasoning_effort)
 from marsha.findings import Finding
 from marsha import repo_context
 from marsha.diff_validation import (
     ValidationCheck,
     ValidationMetaResult,
+    adjudicate_rejected_finding,
     finding_id,
     run_validation_meta_review,
 )
+from marsha.llm import _IMPL_CONSOLIDATE_PROMPT, consolidate_findings
 from marsha.log import debug_print, log
 from marsha.mappers import get_mapper
 from marsha.personas import (
@@ -57,6 +61,10 @@ MAX_VALIDATION_FIX_PASSES = 3
 # whether the implementor addressed its prior findings or rejected them (and why) — not the full
 # history, which the reviewer no longer needs once the code is in its final state.
 REVIEW_HISTORY_CYCLES = 2
+# Minimum Jaccard overlap of content tokens for two findings to count as the same thread
+# (the closure and adjudication track a re-raised concern across the positional label churn and
+# line drift that exact-match deduping and the [Name-Label] key cannot).
+_THREAD_SIMILARITY = 0.4
 # How much of a spec / conventions doc is handed to a prompt (the rest is
 # retrievable via tools).
 DIFF_SOURCE_LIMIT = 48_000
@@ -371,6 +379,15 @@ def _reviewer_history_block(
                         f'"{reason}"')
             else:
                 lines.append('  Disposition: addressed by the implementor')
+                refutation = str(f.get('refutation', '') or '').strip()
+                if refutation:
+                    # A critic refutation the reviewer did not win (the finding was not
+                    # rejected, so it reached the implementor unopposed): the reviewer must
+                    # see it, or it silently re-raises a thread the critic already refuted.
+                    lines.append(
+                        f'  Note: the critic refuted this finding — "{refutation}". Re-raise '
+                        'it only if you can re-ground it in code or sources the critic has '
+                        'not already seen; otherwise let it stand.')
     return '\n'.join(lines)
 
 
@@ -765,12 +782,118 @@ def _closed_findings_block(findings: list[Finding]) -> str:
     return '\n'.join(lines)
 
 
+def _file_path(location: str) -> str:
+    # The file path of a location, with its trailing :<line> stripped (line numbers drift as the
+    # code is edited, so two findings at the same file on different lines are still the same
+    # thread). Empty stays empty.
+    loc = (location or '').strip()
+    if not loc:
+        return ''
+    return re.sub(r':\d+\s*$', '', loc).strip()
+
+
+def _desc_tokens(desc: str) -> frozenset[str]:
+    # The content tokens of a finding's description (lowercased words/digits, very short tokens
+    # dropped as stopword-like), the basis for the description-similarity part of a thread key.
+    return frozenset(
+        t for t in re.findall(r'[a-z0-9]+', (desc or '').lower()) if len(t) > 2)
+
+
+def _same_thread(a: Finding, b: Finding) -> bool:
+    # True when two findings are the same thread: the same reviewer, the same file (or one of
+    # them unlocated), and similar descriptions (content-token overlap above the threshold).
+    # Tolerates the positional label churn and the line drift that defeat exact matching.
+    if str(a.get('name', '')) != str(b.get('name', '')):
+        return False
+    fa, fb = _file_path(str(a.get('location', ''))), _file_path(str(b.get('location', '')))
+    if fa and fb and fa != fb:
+        return False
+    ta, tb = _desc_tokens(str(a.get('desc', ''))), _desc_tokens(str(b.get('desc', '')))
+    if not ta or not tb:
+        return False
+    union = len(ta | tb)
+    return union > 0 and len(ta & tb) / union >= _THREAD_SIMILARITY
+
+
+def _prior_rejection(
+        history: list[tuple[list[Finding], dict[str, str]]],
+        finding: Finding) -> tuple[Finding, str] | None:
+    # The (prior finding, rejection reason) for a thread the implementor rejected in a past cycle
+    # that `finding` now re-raises, or None. This is the signal that escalates to the
+    # spec-authority adjudicator (Fix 1). Matched by stable thread identity, not the churning
+    # [Name-Label].
+    for findings, rejections in history:
+        for prior in findings:
+            if prior.get('name') != finding.get('name'):
+                continue
+            pid = finding_id(prior)
+            if pid in rejections and _same_thread(prior, finding):
+                return prior, rejections[pid]
+    return None
+
+
+async def _consolidate_panel_findings(
+        findings: list[Finding], model: str, *,
+        review_reasoning: str | None = None, debug: bool = False) -> list[Finding]:
+    # FIX 2: one LLM pass that collapses same-root-cause findings across reviewers into roughly
+    # one item per root cause, before the harness reconciles, critiques, and hands them to the
+    # implementor. It preserves each group's [Name-Label] (so todo/history keys and provenance
+    # survive) and its highest severity. Best-effort: a failed, empty, or non-shrinking response
+    # returns the input unchanged, so a consolidation error can never strand actionable findings.
+    if len(findings) <= 1:
+        return findings
+    context = ('Consolidate the review findings below before the implementor addresses them. '
+               'Merge findings that describe the SAME root cause even when different reviewers '
+               'raise them or they point at nearby lines; keep the most detailed description and '
+               'the highest severity, and preserve exactly one [Name-Label] per group.')
+    try:
+        return await consolidate_findings(
+            context, findings, model, debug=debug, allow_empty=False,
+            reasoning_effort=review_reasoning, seed=REVIEW_SEED,
+            prompt=_IMPL_CONSOLIDATE_PROMPT)
+    except Exception as error:
+        log(f'diff: findings consolidation unavailable; keeping the panel as-is: {error}')
+        return findings
+
+
+def _mandated_findings_block(findings: list[Finding]) -> str:
+    # Findings the spec-authority adjudicator ruled the implementor MUST fix (the implementor
+    # rejected one, the panel re-raised it, and the adjudicator upheld the spec over the
+    # rejection). Shown separately from ordinary findings: these are binding, not suggestions.
+    lines: list[str] = []
+    for f in findings:
+        location = f' {f["location"]}' if f['location'] else ''
+        lines.append(
+            f"- [{f['name']}-{f['label']}] {f['severity']}{location} - {f['desc'].strip()}")
+    lines.append(
+        'The review adjudicator has ruled, against the locked specification, that the implementor '
+        'MUST fix the findings above (the implementor rejected one and the panel re-raised it, and '
+        'the adjudicator upheld the spec over the rejection). Fix them; do not reject them. A '
+        'mandated finding that is rejected again is not re-adjudicated — it stays open until it '
+        'is fixed.')
+    return '\n'.join(lines)
+
+
 def _cycle_fix_request(findings: list[Finding], checks: list[ValidationCheck],
                        base_name: str, safe: bool, cycle: int,
                        meta_summary: str = '',
                        todo_items: str = '',
-                       closed_findings: list[Finding] | None = None) -> str:
-    request = _address_findings_request(findings, base_name, safe=safe)
+                       closed_findings: list[Finding] | None = None,
+                       mandated: list[Finding] | None = None) -> str:
+    # Mandated findings are shown only in the binding mandated block (below), not again in
+    # the ordinary findings list, so the implementor cannot read them as rejectable.
+    mandated = mandated or []
+    mandated_ids = {finding_id(f) for f in mandated}
+    ordinary = [f for f in findings if finding_id(f) not in mandated_ids]
+    if ordinary:
+        request = _address_findings_request(ordinary, base_name, safe=safe)
+    elif mandated:
+        request = ('All of this cycle\'s review findings are mandated by the review '
+                   'adjudicator (below): the implementor rejected one, the panel re-raised '
+                   'it, and the locked spec requires the fix. Fix them; do not reject '
+                   'them.')
+    else:
+        request = _address_findings_request(findings, base_name, safe=safe)
     parts = [
         f'## CI checkpoint {cycle}: review/validation remains open\n'
         'Continue the existing implementation session. The original locked specification and '
@@ -785,6 +908,11 @@ def _cycle_fix_request(findings: list[Finding], checks: list[ValidationCheck],
             '# Findings closed by the review harness this cycle\n\n'
             + tools.wrap_untrusted('closed-findings',
                                    _closed_findings_block(closed_findings)))
+    if mandated:
+        parts.append(
+            '# Findings the review adjudicator has mandated (binding: fix, do not reject)\n\n'
+            + tools.wrap_untrusted('mandated-findings',
+                                   _mandated_findings_block(mandated)))
     if meta_summary:
         parts.append('# Validation meta-review context (untrusted review data)\n\n'
                      + tools.wrap_untrusted('validation-meta-review', meta_summary))
@@ -991,10 +1119,12 @@ def _address_findings_request(findings: list[Finding], base_name: str,
 
 async def _run_implementor(ctx: tools.ToolContext, request: str, model: str,
                            max_failures: int, debug: bool, *,
-                           history: list[dict[str, str]] | None = None) -> str:
+                           history: list[dict[str, str]] | None = None,
+                           reasoning_effort: str | None = None) -> str:
     # Resume the same message history at each CI checkpoint. The mapper is stateless between calls;
     # the history list is the conversation. Raises ToolFailureLimitExceeded when the consecutive-
-    # failure budget is exhausted.
+    # failure budget is exhausted. `reasoning_effort` defaults to the implementor's maximum
+    # reasoning (to test whether it raises first-pass output quality); the caller overrides it.
     system = IMPL_SYSTEM_PROMPT + tools.tool_instructions(ctx)
     if ctx.repository_map:
         system += ('\n\n## Repository map (orientation only; not feature requirements)\n'
@@ -1011,7 +1141,7 @@ async def _run_implementor(ctx: tools.ToolContext, request: str, model: str,
         system += (f'\nCommands you may run in this repository '
                    f'(whitelisted; anything else is refused):\n{cmd_lines}\n')
     mapper = get_mapper(system, n_results=1, model=model, label='diff:implementor',
-                        reasoning_effort='high')
+                        reasoning_effort=reasoning_effort or DEFAULT_IMPL_REASONING_EFFORT)
     return cast(
         str, await tools.run_with_tools(
             mapper, request, ctx, debug=debug, max_rounds=IMPL_MAX_TOOL_ROUNDS,
@@ -1051,7 +1181,8 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
                        model: str, debug: bool, constraints: str,
                        validation_report: str,
                        review_history: list[tuple[list[Finding], dict[str, str]]] | None = None,
-                       no_network: bool = False) -> list[Finding]:
+                       no_network: bool = False,
+                       reasoning_effort: str | None = None) -> list[Finding]:
     # One code-review pass over the current working-tree diff. Validation is executed by the outer
     # cycle and supplied as evidence; the validation meta-reviewer reconciles it with these findings.
     #
@@ -1111,7 +1242,7 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
         findings = await _review_pass(
             reviewers, message, model, base_name, base_ref, 1, guidance, tool_ctx,
             prior_block_by_number, prior_labels_by_number,
-            REVIEW_REASONING_EFFORT, REVIEW_SEED, debug,
+            reasoning_effort or REVIEW_REASONING_EFFORT, REVIEW_SEED, debug,
             fail_on_incomplete=True, working_tree=True)
     except Exception as e:
         # The review did not complete (a reviewer failed with nothing to fall back on). That is
@@ -1131,19 +1262,36 @@ async def _run_review_loop(
         review_cycles: int,
         baseline_checks: list[ValidationCheck] | None = None,
         implementor_history: list[dict[str, str]] | None = None,
+        impl_model: str | None = None,
+        impl_reasoning: str | None = None,
+        review_reasoning: str | None = None,
 ) -> tuple[bool, list[Finding], list[ValidationCheck]]:
     """Iterate validation, independent review, meta-review, and batch repair.
 
     ``review_cycles`` is the number of complete review iterations, not the number of per-finding
     conversations. Validation-only mode (zero cycles) still runs and repairs validation failures.
+    ``model`` drives the review gate and the meta-reviewer; ``impl_model``/``impl_reasoning``
+    drive the implementor's repair calls (falling back to ``model`` and the implementor's default
+    reasoning when not given), and ``review_reasoning`` drives the review gate (falling back to
+    the review default).
     """
+    effective_impl_model = impl_model or model
+    effective_impl_reasoning = impl_reasoning or DEFAULT_IMPL_REASONING_EFFORT
+    effective_review_reasoning = review_reasoning or REVIEW_REASONING_EFFORT
     previous: list[Finding] = []
-    # The critic's refutations from the previous cycle, keyed by finding ID. A finding the
-    # critic refutes in two consecutive cycles is closed by the harness: the panel re-asserts
-    # it and the critic refutes it again, so the thread is not converging, and it is dropped
-    # from the actionable set (it no longer reaches the implementor or the meta-reviewer). A
-    # cycle in which the finding is not refuted — or not raised at all — resets the count.
-    refuted_last_cycle: dict[str, str] = {}
+    # The critic's refutations from the previous cycle, as (finding, reason) pairs, matched by
+    # stable thread identity (reviewer + file + description) rather than the churning [Name-Label].
+    # A thread the critic refutes in two consecutive cycles is closed by the harness: the panel
+    # re-asserts it and the critic refutes it again, so the thread is not converging, and it is
+    # dropped from the actionable set (it no longer reaches the implementor or the meta-reviewer).
+    # A cycle in which the thread is not refuted — or not raised at all — resets the count.
+    refuted_last_cycle: list[tuple[Finding, str]] = []
+    # Threads already escalated to the spec-authority adjudicator: (finding, verdict) pairs,
+    # verdict in {'close', 'mandate'}. The verdict is final per thread, matched by stable thread
+    # identity (not the churning label or the exact wording): a re-raised thread is never
+    # re-adjudicated — a mandated one stays binding (and stays open if re-rejected, to the
+    # cycle cap), a closed one stays closed.
+    adjudicated: list[tuple[Finding, str]] = []
     # The past review cycles, for each re-reviewing reviewer: (that cycle's panel findings, the
     # implementor's rejections recorded while repairing it, keyed by finding ID). Trimmed to
     # REVIEW_HISTORY_CYCLES so a reviewer sees the past couple of cycles — not the full history.
@@ -1167,7 +1315,8 @@ async def _run_review_loop(
             # accepted with a complete checklist, or raises after the bounded finish bounces.
             await _run_implementor(
                 impl_ctx, _todo_completion_request(impl_ctx, base_name, safe),
-                model, max_failures, debug, history=implementor_history)
+                effective_impl_model, max_failures, debug,
+                history=implementor_history, reasoning_effort=effective_impl_reasoning)
         if tools.todo_list_ready(impl_ctx):
             return True, []
         return False, _todo_findings(impl_ctx)
@@ -1203,7 +1352,9 @@ async def _run_review_loop(
                     _cycle_fix_request(
                         failures, checks, base_name, safe, cycle,
                         todo_items=tools.format_todo_list(impl_ctx)),
-                    model, max_failures, debug, history=implementor_history)
+                    effective_impl_model, max_failures, debug,
+                    history=implementor_history,
+                    reasoning_effort=effective_impl_reasoning)
                 if not tools.todo_list_ready(impl_ctx):
                     return False, checks, _todo_findings(impl_ctx)
                 continue
@@ -1233,7 +1384,9 @@ async def _run_review_loop(
                     _cycle_fix_request(
                         failures, checks, base_name, safe, attempt + 1,
                         todo_items=tools.format_todo_list(impl_ctx)),
-                    model, max_failures, debug, history=implementor_history)
+                    effective_impl_model, max_failures, debug,
+                    history=implementor_history,
+                    reasoning_effort=effective_impl_reasoning)
             except tools.ToolFailureLimitExceeded:
                 raise
             except KeyboardInterrupt:
@@ -1261,22 +1414,81 @@ async def _run_review_loop(
             cwd, base_name, base_ref, spec_text, model, debug,
             constraints=constraints, validation_report=_validation_report(
                 checks),
-            review_history=list(review_history), no_network=safe)
-        # Close the threads the critic refutes two cycles in a row. A closed finding is dropped
-        # from the actionable set — no todo item, no meta-reviewer input — but it stays in this
-        # cycle's reviewer history with its closure reason, so the reviewer that raised it sees
-        # why it was closed.
-        refuted_this_cycle = {finding_id(f): str(f['refutation']).strip()
-                              for f in panel_findings if f.get('refutation')}
-        closed_this_cycle = [f for f in panel_findings
-                             if finding_id(f) in refuted_this_cycle
-                             and finding_id(f) in refuted_last_cycle]
+            review_history=list(review_history), no_network=safe,
+            reasoning_effort=effective_review_reasoning)
+        # FIX 2 (consolidation): collapse same-root-cause findings across reviewers before the
+        # harness reconciles, critiques, and hands them to the implementor. This shrinks a panel
+        # that re-states one issue under many [Name-Label]s to roughly one item per root cause,
+        # and relieves the implementor's context pressure. Best-effort: a failed or non-shrinking
+        # pass returns the input unchanged.
+        panel_findings = await _consolidate_panel_findings(
+            panel_findings, model, review_reasoning=effective_review_reasoning,
+            debug=debug)
+        # FIX 3 (closure, thread-identity keyed): close a thread the critic refutes in two
+        # consecutive cycles, matched by stable identity (reviewer + file + description) rather
+        # than the churning [Name-Label] — under positional label churn the old finding-id rule
+        # could never fire. A closed finding is dropped from the actionable set (no todo item, no
+        # meta-reviewer input) but stays in this cycle's reviewer history with its closure reason,
+        # so the reviewer that raised it sees why it was closed.
+        refuted_this_cycle = [
+            (f, str(f['refutation']).strip()) for f in panel_findings
+            if f.get('refutation')]
+        closed_this_cycle: list[Finding] = []
+        closed_reasons: dict[str, str] = {}
+        for f, reason in refuted_this_cycle:
+            if any(_same_thread(f, prev_f) for prev_f, _ in refuted_last_cycle):
+                closed_this_cycle.append(f)
+                closed_reasons[finding_id(f)] = (
+                    f'Closed by the review harness: refuted two cycles in a row — {reason}')
         closed_ids = {finding_id(f) for f in closed_this_cycle}
         refuted_last_cycle = refuted_this_cycle
         if closed_ids:
             log('diff: closed finding thread(s) refuted two cycles in a row: '
                 + ', '.join(sorted(closed_ids)))
         panel_findings = [f for f in panel_findings if finding_id(f) not in closed_ids]
+        # FIX 1 (adjudication): a finding the implementor rejected that the panel re-raises in a
+        # later cycle is a first-class stalemate (it ate the final hours of run-58). Escalate the
+        # thread ONCE to the spec-authority adjudicator (locked spec + the rejection reason + the
+        # re-raise) and take a binding verdict: CLOSE (the rejection is spec-grounded; drop the
+        # thread) or MANDATE (the spec requires the fix; the implementor must make it). Runs only
+        # on threads the two-cycle refutation closure did not already drop; the verdict is final
+        # (a thread is never re-adjudicated).
+        mandated: list[Finding] = []
+        survivors: list[Finding] = []
+        for f in panel_findings:
+            stored = next((v for prev_f, v in adjudicated if _same_thread(f, prev_f)),
+                          None)
+            if stored is not None:
+                # The verdict is final per thread, so a re-raised thread is never re-adjudicated:
+                # a mandated one stays binding (and stays open if re-rejected); a closed one
+                # stays closed.
+                if stored == 'mandate':
+                    mandated.append(f)
+                    survivors.append(f)
+                else:
+                    log(f'diff: dropping re-raised thread already closed by spec '
+                        f'adjudication: {finding_id(f)}')
+                continue
+            prior = _prior_rejection(review_history, f)
+            if prior is None:
+                survivors.append(f)
+                continue
+            orig, rejection_reason = prior
+            verdict, adj_reason = await adjudicate_rejected_finding(
+                spec_text, orig, rejection_reason, f, model)
+            adjudicated.append((f, verdict))
+            if verdict == 'close':
+                closed_this_cycle.append(f)
+                closed_ids.add(finding_id(f))
+                closed_reasons[finding_id(f)] = (
+                    'Closed by the review harness: the implementor rejected this and the panel '
+                    f're-raised it; spec adjudication upheld the rejection — {adj_reason}')
+            else:
+                log(f'diff: spec adjudication mandated a fix for {finding_id(f)} '
+                    f'(re-raised after implementor rejection): {adj_reason}')
+                mandated.append(f)
+                survivors.append(f)
+        panel_findings = survivors
         current = dedup_findings(panel_findings + _validation_findings(checks))
         if not previous:
             meta = ValidationMetaResult(
@@ -1335,8 +1547,11 @@ async def _run_review_loop(
                 _cycle_fix_request(active, checks, base_name, safe, cycle,
                                    meta.summary,
                                    tools.format_todo_list(impl_ctx),
-                                   closed_findings=closed_this_cycle),
-                model, max_failures, debug, history=implementor_history)
+                                   closed_findings=closed_this_cycle,
+                                   mandated=mandated),
+                effective_impl_model, max_failures, debug,
+                history=implementor_history,
+                reasoning_effort=effective_impl_reasoning)
         except tools.ToolFailureLimitExceeded:
             raise
         except KeyboardInterrupt:
@@ -1351,10 +1566,9 @@ async def _run_review_loop(
         # item reopens with the rejection visible to the implementor. A closed finding is kept
         # in the cycle's findings with its closure as the disposition, so the reviewer that
         # raised it sees it was closed (and why), not merely that it vanished.
-        closed_rejections = {
-            finding_id(f): ('Closed by the review harness: refuted two cycles in a row — '
-                            f'{str(f.get("refutation", "")).strip()}')
-            for f in closed_this_cycle}
+        # The closure reason (two-cycle refutation or spec adjudication) is recorded per finding,
+        # so the reviewer that raised it sees WHY it was closed, not merely that it vanished.
+        closed_rejections = {fid: closed_reasons[fid] for fid in closed_ids}
         review_history.append((
             list(panel_findings) + list(closed_this_cycle),
             {item.key: item.rejection_reason for item in impl_ctx.todo_items
@@ -1396,7 +1610,11 @@ async def _propose_and_maybe_refine(
         base_ref: str, impl_ctx: tools.ToolContext, commit_title: str,
         validation_cmd: str, review_result: str, model: str, max_failures: int,
         review_cycles: int, debug: bool,
-        baseline_checks: list[ValidationCheck] | None = None
+        baseline_checks: list[ValidationCheck] | None = None,
+        impl_model: str | None = None,
+        impl_reasoning: str | None = None,
+        review_model: str | None = None,
+        review_reasoning: str | None = None,
 ) -> tuple[int, str, str]:
     # Show the proposed PR title/body; on acceptance finish; on rejection optionally refine the
     # source (and, if it locks, resume implementation + validation + a clean review on the same
@@ -1491,13 +1709,16 @@ async def _propose_and_maybe_refine(
             await _run_implementor(
                 impl_ctx, _impl_request(
                     spec_text, explicit, base_name, False),
-                model, max_failures, debug, history=implementor_history)
+                impl_model or model, max_failures, debug,
+                history=implementor_history, reasoning_effort=impl_reasoning)
             clean, remaining, checks = await _run_review_loop(
-                impl_ctx, cwd, base_name, base_ref, spec_text, model,
+                impl_ctx, cwd, base_name, base_ref, spec_text, review_model or model,
                 max_failures, debug, False, validation_cmd, True,
                 impl_ctx.constraints, review_cycles,
                 baseline_checks=baseline_checks,
-                implementor_history=implementor_history)
+                implementor_history=implementor_history,
+                impl_model=impl_model or model, impl_reasoning=impl_reasoning,
+                review_reasoning=review_reasoning)
             if not clean:
                 print(f'Review/validation loop not clean ({len(remaining)} unresolved finding(s)); '
                       'leaving the existing commit intact. '
@@ -1568,7 +1789,17 @@ async def run_diff(
             'error: --max-tool-failure must be a positive integer.',
             file=sys.stderr)
         return 2
+    # The standard model drives spec analysis, repo-context gathering, and the PR proposal. The
+    # implementor and the reviewers may run on their own model/reasoning (--impl-* / --review-*),
+    # each falling back to the standard model when its model is not chosen.
     model = resolve_model()
+    impl_model = resolve_impl_model()
+    review_model = resolve_review_model()
+    impl_reasoning = resolve_impl_reasoning_effort()
+    review_reasoning = resolve_review_reasoning_effort()
+    if debug:
+        print(f'Implementor: model {impl_model} (reasoning {impl_reasoning}); '
+              f'reviewers: model {review_model} (reasoning {review_reasoning})')
 
     # --- Design gate: resolve the source and confirm the spec is locked (no edits yet). ---
     try:
@@ -1688,7 +1919,7 @@ async def run_diff(
     impl_ctx = tools.ToolContext(
         phase=phase, workdir=cwd, backend=backends.current(),
         run_whitelist=run_whitelist, spec_text=impl_spec, base_ref=base_ref,
-        repository_map=repository_map, constraints=constraints, model=model,
+        repository_map=repository_map, constraints=constraints, model=impl_model,
         no_network=safe)
     implementor_history: list[dict[str, str]] = []
     impl_report = ''
@@ -1700,13 +1931,15 @@ async def run_diff(
             impl_report = await _run_implementor(
                 impl_ctx, _impl_request(
                     impl_spec, explicit_conventions, base_name, safe, impl_comments),
-                model, max_tool_failure, debug, history=implementor_history)
+                impl_model, max_tool_failure, debug,
+                history=implementor_history, reasoning_effort=impl_reasoning)
         else:
             debug_print('Implementing the spec in the working tree...')
             impl_report = await _run_implementor(
                 impl_ctx, _impl_request(
                     impl_spec, explicit_conventions, base_name, safe, impl_comments),
-                model, max_tool_failure, debug, history=implementor_history)
+                impl_model, max_tool_failure, debug,
+                history=implementor_history, reasoning_effort=impl_reasoning)
     except tools.ToolFailureLimitExceeded as e:
         await _report(cwd, base_ref, short, ticket_id, design='locked',
                       validation='not run (implementation stopped)',
@@ -1756,10 +1989,11 @@ async def run_diff(
     # code review is disabled with zero cycles, normal mode still validates before it can commit.
     try:
         clean, remaining, checks = await _run_review_loop(
-            impl_ctx, cwd, base_name, base_ref, impl_spec, model,
+            impl_ctx, cwd, base_name, base_ref, impl_spec, review_model,
             max_tool_failure, debug, safe, validation_cmd, validation_allowed,
             constraints, review_cycles, baseline_checks=baseline_checks,
-            implementor_history=implementor_history)
+            implementor_history=implementor_history, impl_model=impl_model,
+            impl_reasoning=impl_reasoning, review_reasoning=review_reasoning)
     except PrimaryValidationUnavailable as error:
         await _report(cwd, base_ref, short, ticket_id, design='locked',
                       validation=f'UNAVAILABLE ({error})', review='not run',
@@ -1821,7 +2055,9 @@ async def run_diff(
         read_line, cwd, source, impl_spec, original_fields, current_repo, base_name,
         base_ref, impl_ctx, commit_title, validation_cmd, review_result, model,
         max_tool_failure, review_cycles, debug,
-        baseline_checks=baseline_checks)
+        baseline_checks=baseline_checks,
+        impl_model=impl_model, impl_reasoning=impl_reasoning,
+        review_model=review_model, review_reasoning=review_reasoning)
     await _report(cwd, base_ref, short, ticket_id, design='locked', validation=validation,
                   review=review_result, commit=f'{commit_sha} ({commit_title})')
     return exit_code

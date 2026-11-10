@@ -78,6 +78,18 @@ _cli_model: str | None = None
 _cli_strong_model: str | None = None
 _cli_provider: str | None = None
 _cli_api_base: str | None = None
+# Per-role overrides for `marsha diff`: the implementor and the reviewers may run on
+# different models and reasoning efforts. When a role's model is not chosen it falls back to
+# the standard model (resolve_model); its reasoning effort falls back to the role's default.
+_cli_impl_model: str | None = None
+_cli_review_model: str | None = None
+_cli_impl_reasoning_effort: str | None = None
+_cli_review_reasoning_effort: str | None = None
+
+# The implementor defaults to maximum reasoning (to test whether it raises first-pass output
+# quality); the reviewers default to 'high' (matching review.REVIEW_REASONING_EFFORT).
+DEFAULT_IMPL_REASONING_EFFORT = 'max'
+DEFAULT_REVIEW_REASONING_EFFORT = 'high'
 
 
 def get_config_dir() -> str:
@@ -145,6 +157,26 @@ def set_cli_provider(provider: str) -> None:
 def set_cli_api_base(base: str) -> None:
     global _cli_api_base
     _cli_api_base = base
+
+
+def set_cli_impl_model(model: str | None) -> None:
+    global _cli_impl_model
+    _cli_impl_model = model
+
+
+def set_cli_review_model(model: str | None) -> None:
+    global _cli_review_model
+    _cli_review_model = model
+
+
+def set_cli_impl_reasoning_effort(effort: str | None) -> None:
+    global _cli_impl_reasoning_effort
+    _cli_impl_reasoning_effort = effort
+
+
+def set_cli_review_reasoning_effort(effort: str | None) -> None:
+    global _cli_review_reasoning_effort
+    _cli_review_reasoning_effort = effort
 
 
 def resolve_provider() -> str:
@@ -226,3 +258,34 @@ def strong_model_is_pinned() -> bool:
     # As model_is_pinned, for the strong model (the model_strong config key).
     return _cli_strong_model is not None or bool(
         load_config_file().get('model_strong'))
+
+
+def resolve_impl_model() -> str:
+    """The implementor's model: --impl-model when chosen, else the standard model."""
+    return _cli_impl_model or resolve_model()
+
+
+def resolve_review_model() -> str:
+    """The reviewers' model: --review-model when chosen, else the standard model."""
+    return _cli_review_model or resolve_model()
+
+
+def resolve_impl_reasoning_effort() -> str:
+    """The implementor's reasoning effort: --impl-reasoning-effort, else its default."""
+    return _cli_impl_reasoning_effort or DEFAULT_IMPL_REASONING_EFFORT
+
+
+def resolve_review_reasoning_effort() -> str:
+    """The reviewers' reasoning effort: --review-reasoning-effort, else its default."""
+    return _cli_review_reasoning_effort or DEFAULT_REVIEW_REASONING_EFFORT
+
+
+def impl_model_is_pinned() -> bool:
+    # True when the implementor model was explicitly chosen (--impl-model), so a local backend's
+    # auto-matching never remaps it (the same pinning semantics as --model).
+    return _cli_impl_model is not None
+
+
+def review_model_is_pinned() -> bool:
+    # As impl_model_is_pinned, for the reviewers' model (--review-model).
+    return _cli_review_model is not None

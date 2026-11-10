@@ -13,7 +13,10 @@ from typing import Any, NoReturn, cast
 
 from marsha import backends
 from marsha.config import (resolve_model, resolve_provider, resolve_api_base, is_local_backend,
-                           set_cli_api_base, set_cli_model, set_cli_provider)
+                           resolve_impl_model, resolve_review_model,
+                           set_cli_api_base, set_cli_model, set_cli_provider,
+                           set_cli_impl_model, set_cli_review_model,
+                           set_cli_impl_reasoning_effort, set_cli_review_reasoning_effort)
 from marsha.config_cli import run_config
 from marsha.context import discover_models
 from marsha.model_match import apply_available_models
@@ -272,7 +275,29 @@ diff_parser.add_argument('--trace', action='store_true',
 diff_parser.add_argument('--trace-full', action='store_true',
                          help='As --trace, but also dump full prompts/responses.')
 diff_parser.add_argument('--model',
-                         help='Model to use for the analysis, implementation, and review.')
+                         help='Model to use for the analysis, implementation, and review. '
+                              'When --impl-model / --review-model are given they override this '
+                              'for their respective role.')
+diff_parser.add_argument('--impl-model',
+                         help='Model for the implementor (the agent that writes and repairs the '
+                              'code). Defaults to --model.')
+diff_parser.add_argument('--review-model',
+                         help='Model for the review panel and its critic (the reviewers of the '
+                              'implementor\'s work). Defaults to --model.')
+diff_parser.add_argument('--impl-reasoning-effort',
+                         choices=['none', 'low', 'medium',
+                                  'high', 'xhigh', 'max'],
+                         default=None,
+                         help='Reasoning effort for the implementor LLM calls. Higher is more '
+                              'thorough but slower. GPT-6 accepts none/low/medium/high/xhigh/'
+                              'max. Default: max.')
+diff_parser.add_argument('--review-reasoning-effort',
+                         choices=['none', 'low', 'medium',
+                                  'high', 'xhigh', 'max'],
+                         default=None,
+                         help='Reasoning effort for the review panel/critic LLM calls. Higher is '
+                              'more thorough but slower. GPT-6 accepts none/low/medium/high/'
+                              'xhigh/max. Default: high.')
 diff_parser.add_argument('--provider', choices=['openai', 'anthropic'],
                          help='LLM provider: openai (default) or anthropic (Claude).')
 diff_parser.add_argument('--api-base',
@@ -416,6 +441,13 @@ def _setup_runtime(args: Any, require_toolchain: bool = True) -> None:
     set_cli_model(args.model)
     set_cli_provider(args.provider)
     set_cli_api_base(args.api_base)
+    # Per-role overrides (only `diff` defines them; the others leave them unset and inherit the
+    # standard model). An explicitly chosen per-role model is pinned (never remapped), matching
+    # --model's semantics.
+    set_cli_impl_model(getattr(args, 'impl_model', None))
+    set_cli_review_model(getattr(args, 'review_model', None))
+    set_cli_impl_reasoning_effort(getattr(args, 'impl_reasoning_effort', None))
+    set_cli_review_reasoning_effort(getattr(args, 'review_reasoning_effort', None))
     client = create_client(args.api_base)
     set_client(client)
     # On a local/OpenAI-compatible server the requested model name is ignored
@@ -429,6 +461,10 @@ def _setup_runtime(args: Any, require_toolchain: bool = True) -> None:
     # Validate the resolved model before a subcommand starts doing repository or spec work. The
     # mapper repeats this check for fallback models and immediately before every later request.
     ensure_price_limit(resolve_model())
+    # An explicitly chosen per-role model (diff) is pinned and used as-is, so validate it too;
+    # the resolvers fall back to the standard model when the role is not chosen.
+    ensure_price_limit(resolve_impl_model())
+    ensure_price_limit(resolve_review_model())
     # Bind the target-language backend (--target) and verify its toolchain.
     target = backends.select(args.target)
     if require_toolchain and not target.toolchain_ok():

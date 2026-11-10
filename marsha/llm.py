@@ -176,6 +176,24 @@ Output no prose, no numbering, no code fences, and no finding that was not in th
  '''
 
 
+# The implementor-side consolidation for `marsha diff`: unlike the internal (_DIFF_COMPACT) and
+# posted (_COMPACT) variants, this may merge findings of ANY severity when they share a root
+# cause (that is the point — a panel of reviewers restates one issue many times). It keeps the
+# highest severity and the most detailed description of each group and preserves one [Name-Label]
+# per group so the implementor's todo/history keys and provenance survive.
+_IMPL_CONSOLIDATE_PROMPT = '''You are consolidating a list of code-review findings before the implementor addresses them.
+You are given findings, one per line, each referenced by a [Name-Label]. Several independent reviewers may raise the SAME root cause (the same underlying problem) with different wording, at nearby lines, or from different angles.
+Reduce the list by doing ONLY the following:
+1. When two or more findings describe the SAME root cause — the same underlying problem in the same area of the code — keep ONLY the single most detailed one, at the highest severity of the group, and drop the rest. Merge these regardless of severity; a MAJOR restated by three reviewers is still one root cause.
+2. When two findings make contradictory claims about the same code, keep only the one grounded in the actual code and drop the other.
+Do NOT merge findings that are genuinely DIFFERENT problems (different behavior, different requirement, different file or component). When in doubt whether two findings share a root cause, keep them separate.
+You MUST preserve each kept finding's [Name-Label] exactly as it was given: do not rename, renumber, or invent labels. The reduced list may therefore skip some letter/number combinations.
+Respond with ONLY the reduced list, one finding per line, in exactly the format you were given:
+- [Name-Label] SEVERITY <location> - <description>
+Output no prose, no numbering, no code fences, and no finding that was not in the input. If no findings should be kept, respond with exactly: NO FINDINGS
+  '''
+
+
 def _trim_findings_to_budget(findings: list[Finding], fits_check: Callable[[
                              list[Finding]], bool]) -> list[Finding]:
     # Deterministic last-resort reduction: drop findings from lowest to highest severity until
@@ -194,7 +212,8 @@ async def consolidate_findings(context_block: str, findings: list[Finding],
                                retries: int = 3, allow_empty: bool = False,
                                reasoning_effort: str | None = None,
                                seed: int | None = None,
-                               internal: bool = False) -> list[Finding]:
+                               internal: bool = False,
+                               prompt: str | None = None) -> list[Finding]:
     # An LLM pass that shrinks a findings list before it is posted or acted upon. For
     # external reviews (`internal=False`), it aggressively drops non-defects (style,
     # theoretical concerns, micro-opts). For internal implementation reviews
@@ -202,7 +221,7 @@ async def consolidate_findings(context_block: str, findings: list[Finding],
     # survive so the implementor can address them. Tries up to `retries` times, keeping
     # the smallest well-formed result strictly smaller than the input; otherwise it
     # returns the input unchanged. `context_block` is the surrounding context.
-    prompt = _DIFF_COMPACT_PROMPT if internal else _COMPACT_PROMPT
+    prompt = prompt or (_DIFF_COMPACT_PROMPT if internal else _COMPACT_PROMPT)
     gpt = get_mapper(prompt, n_results=1,
                      stats_stage='third_stage', model=model, label='compact',
                      reasoning_effort=reasoning_effort, seed=seed)
