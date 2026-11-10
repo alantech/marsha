@@ -2085,14 +2085,14 @@ def test_consolidate_panel_findings_is_best_effort() -> None:
     assert asyncio.run(diff._consolidate_panel_findings([a], 'test-model')) == [a]
 
 
-def test_implementor_reasoning_defaults_to_max_and_accepts_override() -> None:
+def test_implementor_reasoning_defaults_to_model_max_and_accepts_override() -> None:
     ctx = tools.ToolContext(phase='implement')
     with patch.object(diff, 'get_mapper') as gm, \
          patch.object(tools, 'run_with_tools', new=AsyncMock(return_value='done')):
         assert asyncio.run(diff._run_implementor(
             ctx, 'do it', 'test-model', 5, False)) == 'done'
         assert gm.call_args.kwargs['model'] == 'test-model'
-        assert gm.call_args.kwargs['reasoning_effort'] == 'max'
+        assert gm.call_args.kwargs['reasoning_effort'] == 'xhigh'
         asyncio.run(diff._run_implementor(
             ctx, 'do it', 'test-model', 5, False, reasoning_effort='low'))
         assert gm.call_args.kwargs['reasoning_effort'] == 'low'
@@ -2143,7 +2143,8 @@ def test_review_loop_threads_per_role_models_and_reasoning() -> None:
 
 def test_review_loop_per_role_defaults_follow_role_defaults() -> None:
     # Without per-role values the implementor inherits the loop's model and the
-    # implementor's default (maximum) reasoning; the review gate uses the review default.
+    # implementor's default (model maximum) reasoning; the review gate uses the
+    # review default.
     from marsha.diff_validation import ValidationCheck, ValidationMetaResult
 
     finding: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
@@ -2175,6 +2176,6 @@ def test_review_loop_per_role_defaults_follow_role_defaults() -> None:
 
     from marsha.review import REVIEW_REASONING_EFFORT
     assert clean and remaining == []
-    assert impl_calls == [('test-model', 'max')]
+    assert impl_calls == [('test-model', 'xhigh')]
     assert panel.await_args is not None
     assert panel.await_args.kwargs['reasoning_effort'] == REVIEW_REASONING_EFFORT

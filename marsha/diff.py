@@ -1123,8 +1123,9 @@ async def _run_implementor(ctx: tools.ToolContext, request: str, model: str,
                            reasoning_effort: str | None = None) -> str:
     # Resume the same message history at each CI checkpoint. The mapper is stateless between calls;
     # the history list is the conversation. Raises ToolFailureLimitExceeded when the consecutive-
-    # failure budget is exhausted. `reasoning_effort` defaults to the implementor's maximum
-    # reasoning (to test whether it raises first-pass output quality); the caller overrides it.
+    # failure budget is exhausted. `reasoning_effort` defaults to the implementor's default
+    # effort (the maximum the model accepts), to test whether it raises first-pass output
+    # quality; the caller overrides it.
     system = IMPL_SYSTEM_PROMPT + tools.tool_instructions(ctx)
     if ctx.repository_map:
         system += ('\n\n## Repository map (orientation only; not feature requirements)\n'

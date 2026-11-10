@@ -190,7 +190,7 @@ def test_diff_per_role_resolvers_fall_back_to_standard_model() -> None:
         standard = config.resolve_model()
         assert config.resolve_impl_model() == standard
         assert config.resolve_review_model() == standard
-        assert config.resolve_impl_reasoning_effort() == 'max'
+        assert config.resolve_impl_reasoning_effort() == 'xhigh'
         assert config.resolve_review_reasoning_effort() == 'high'
         assert not config.impl_model_is_pinned()
         assert not config.review_model_is_pinned()

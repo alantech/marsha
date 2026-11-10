@@ -289,8 +289,8 @@ diff_parser.add_argument('--impl-reasoning-effort',
                                   'high', 'xhigh', 'max'],
                          default=None,
                          help='Reasoning effort for the implementor LLM calls. Higher is more '
-                              'thorough but slower. GPT-6 accepts none/low/medium/high/xhigh/'
-                              'max. Default: max.')
+                              'thorough but slower. GPT-6-luna accepts none/low/medium/high/'
+                              'xhigh (it rejects max). Default: xhigh.')
 diff_parser.add_argument('--review-reasoning-effort',
                          choices=['none', 'low', 'medium',
                                   'high', 'xhigh', 'max'],

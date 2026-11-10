@@ -86,9 +86,11 @@ _cli_review_model: str | None = None
 _cli_impl_reasoning_effort: str | None = None
 _cli_review_reasoning_effort: str | None = None
 
-# The implementor defaults to maximum reasoning (to test whether it raises first-pass output
-# quality); the reviewers default to 'high' (matching review.REVIEW_REASONING_EFFORT).
-DEFAULT_IMPL_REASONING_EFFORT = 'max'
+# The implementor defaults to the maximum reasoning the model accepts ('xhigh' — gpt-6-luna
+# rejects 'max' with a 400, which would stop the run before the first implementor turn), to test
+# whether it raises first-pass output quality; the reviewers default to 'high' (matching
+# review.REVIEW_REASONING_EFFORT).
+DEFAULT_IMPL_REASONING_EFFORT = 'xhigh'
 DEFAULT_REVIEW_REASONING_EFFORT = 'high'
 
 
