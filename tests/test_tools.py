@@ -3939,18 +3939,19 @@ def test_fork_phase_categories() -> None:
     assert 'fork' not in safe and 'run' not in safe
     sub = tools.build_commands(tools.ToolContext(phase='fork',
                                                  completion_mode='submit'))
-    for present in ('submit', 'write-file', 'read-file', 'git', 'notes', 'calc', 'run'):
+    for present in ('submit', 'write-file', 'read-file', 'git', 'notes', 'calc', 'run',
+                    'todo'):
         assert present in sub, present
-    for absent in ('web-search', 'todo', 'review-request', 'punt', 'fork'):
+    for absent in ('web-search', 'review-request', 'punt', 'fork'):
         assert absent not in sub, absent
 
 
 def test_fork_claims_parsing(tmp_path: Any) -> None:
     ctx = _fork_parent_ctx(tmp_path)
-    assert tools._fork_claims(['a.py', 'fix the off-by-one'], ctx) == ['a.py']
+    assert tools._fork_claims(['a.py', 'fix the off-by-one'], ctx) == (['a.py'], None)
     assert tools._fork_claims(['a.py', 'c.py', 'implement X and test it'], ctx) == \
-        ['a.py', 'c.py']
-    assert tools._fork_claims(['a.py', 'a.py', 'task text'], ctx) == ['a.py']
+        (['a.py', 'c.py'], None)
+    assert tools._fork_claims(['a.py', 'a.py', 'task text'], ctx) == (['a.py'], None)
     out = tools._fork_claims([], ctx)
     assert isinstance(out, str) and out.startswith('error:')
     out = tools._fork_claims(['a.py'], ctx)
@@ -3961,6 +3962,133 @@ def test_fork_claims_parsing(tmp_path: Any) -> None:
     # Escaping the working tree is refused.
     out = tools._fork_claims(['../outside.py', 'task text'], ctx)
     assert isinstance(out, str) and 'outside the working tree' in out
+
+
+def test_fork_todos_parsing(tmp_path: Any) -> None:
+    # The optional --todos flag pins the checklist rows a fork may complete; ids must
+    # already exist in the parent's live list.
+    ctx = _fork_parent_ctx(tmp_path)
+    row = tools.add_todo_item(
+        ctx, '[Sage-A1] MAJOR a.py:1: fix the retry install',
+        source='review', key='Sage-A1')
+    assert tools._fork_claims(['a.py', '--todos', str(row.id), 'task text'], ctx) == \
+        (['a.py'], frozenset({row.id}))
+    # The flag may sit anywhere before the quoted subtask; paths around it are kept.
+    assert tools._fork_claims(
+        ['a.py', 'c.py', '--todos', '1,2', 'task text'], ctx) == \
+        (['a.py', 'c.py'], frozenset({1, 2}))
+    # Ids must exist in the parent's checklist.
+    out = tools._fork_claims(['a.py', '--todos', '99', 'task text'], ctx)
+    assert isinstance(out, str) and 'no todo item has id 99' in out
+    # Ids must be positive integers.
+    out = tools._fork_claims(['a.py', '--todos', '1,x', 'task text'], ctx)
+    assert isinstance(out, str) and 'positive integers' in out
+    # A dangling flag (no id list before the subtask) is a parse error.
+    out = tools._fork_claims(['a.py', '--todos', 'task text'], ctx)
+    assert isinstance(out, str) and '--todos needs a comma-separated list' in out
+
+
+def test_todo_tool_fork_scope(tmp_path: Any) -> None:
+    # A fork works the parent's live checklist: it completes only its assigned rows and
+    # never adds rows or rejects findings (rejections stay the parent's to record).
+    parent = _fork_parent_ctx(tmp_path)
+    row = tools.add_todo_item(
+        parent, '[Sage-A1] MAJOR a.py:1: fix the retry install',
+        source='review', key='Sage-A1')
+    other = tools.add_todo_item(
+        parent, '[Rosa-A1] MAJOR c.py:2: fix the parse',
+        source='review', key='Rosa-A1')
+    fork = tools.ToolContext(phase='fork', workdir=parent.workdir,
+                             completion_mode='submit',
+                             todo_items=parent.todo_items,
+                             todo_assignments=frozenset({row.id}))
+    # Completing an assigned row lands on the shared list.
+    out = asyncio.run(tools.todo_tool(['complete', str(row.id)], fork))
+    assert out.startswith('completed todo') and row.completed
+    assert fork.todo_items is parent.todo_items
+    # Other rows, adds, and rejections are out of the fork's scope.
+    out = asyncio.run(tools.todo_tool(['complete', str(other.id)], fork))
+    assert out.startswith('error:') and 'not assigned to this fork' in out
+    assert not other.completed
+    out = asyncio.run(tools.todo_tool(['add', 'a new row'], fork))
+    assert out.startswith('error:') and 'cannot add rows' in out
+    assert len(parent.todo_items) == 3
+    out = asyncio.run(tools.todo_tool(['reject', str(row.id), 'invalid'], fork))
+    assert out.startswith('error:') and '$ submit' in out
+    assert not row.rejected and row.key not in parent.rejection_log
+    # A fork with no assignment cannot complete anything.
+    bare = tools.ToolContext(phase='fork', workdir=parent.workdir,
+                             completion_mode='submit',
+                             todo_items=parent.todo_items)
+    out = asyncio.run(tools.todo_tool(['complete', str(row.id)], bare))
+    assert out.startswith('error:') and 'not assigned any checklist rows' in out
+    # The implementor phase is unchanged: full list access.
+    out = asyncio.run(tools.todo_tool(['complete', str(other.id)], parent))
+    assert out.startswith('completed todo') and other.completed
+
+
+def test_fork_spawn_shares_todo_rows(tmp_path: Any) -> Any:
+    ctx = _fork_parent_ctx(tmp_path)
+    row = tools.add_todo_item(
+        ctx, '[Sage-A1] MAJOR a.py:1: fix the retry install',
+        source='review', key='Sage-A1')
+    ctx.current_messages = [{'role': 'user', 'content': 'REQ'}]
+    ctx.current_fork_point = 1
+    captured: dict[str, Any] = {}
+
+    async def fake_run_with_tools(mapper: Any, request: str,
+                                  tool_ctx: Any, **kwargs: Any) -> str:
+        captured['ctx'] = tool_ctx
+        captured['request'] = request
+        return 'changed a.py'
+
+    def fake_get_mapper(system: Any, **kwargs: Any) -> Any:
+        return object()
+
+    with patch.object(tools, 'get_mapper', new=fake_get_mapper), \
+            patch.object(tools, 'run_with_tools', new=fake_run_with_tools):
+        report, _ = asyncio.run(tools.fork_tool(
+            ['a.py', '--todos', str(row.id), 'fix the retry install and test it'], ctx))
+    assert report == 'a.py: changed a.py'
+    sub = captured['ctx']
+    # The fork works the parent's live checklist: the same list object, scoped rows.
+    assert sub.todo_items is ctx.todo_items
+    assert sub.todo_assignments == frozenset({row.id})
+    # The seed instruction names the assigned rows and the scope rules.
+    request = captured['request']
+    assert 'Your checklist rows' in request
+    assert f'{row.id}. (review) [Sage-A1]' in request
+    assert 'todo complete' in request
+    assert 'todo' in tools.build_commands(sub)
+
+
+def test_fork_batch_todo_conflicts_refuse_fork(tmp_path: Any) -> None:
+    # Two forks assigned the same row: like file claims, row assignments must be
+    # disjoint within a batch. The conflict leaves two valid forks, below MIN_FORKS,
+    # so the whole batch is refused.
+    ctx = _fork_parent_ctx(tmp_path)
+    row = tools.add_todo_item(
+        ctx, '[Sage-A1] MAJOR a.py:1: fix the retry install',
+        source='review', key='Sage-A1')
+    row.completed = True  # it only needs to exist for the assignment; the run ends clean
+    mapper = ScriptedMapper([
+        f'$ fork a.py --todos {row.id} "task one"\n'
+        f'$ fork b.py --todos {row.id} "task two"\n'
+        '$ fork c.py "task three"',
+        DOC + '\n$ finished'])
+    state = {'launches': 0}
+
+    async def fake_fork_tool(args: Any, tool_ctx: Any) -> Any:
+        state['launches'] += 1
+        return 'report', []
+
+    with patch.object(tools, 'fork_tool', new=fake_fork_tool):
+        out = asyncio.run(tools.run_with_tools(mapper, 'REQ', ctx))
+    assert out == DOC
+    assert state['launches'] == 0
+    followup = mapper.calls[1][-1]['content']
+    assert f'todo {row.id} is already assigned to another fork' in followup
+    assert 'only 2 valid fork(s) remain after claim or row conflicts' in followup
 
 
 def test_fork_spawn_contract(tmp_path: Any) -> Any:
@@ -4023,7 +4151,10 @@ def test_fork_spawn_contract(tmp_path: Any) -> Any:
     assert 'You are a fork of the implementor' in request
     sub_cmds = tools.build_commands(sub)
     assert 'submit' in sub_cmds and 'write-file' in sub_cmds and 'run' in sub_cmds
-    assert 'fork' not in sub_cmds and 'todo' not in sub_cmds
+    assert 'fork' not in sub_cmds and 'todo' in sub_cmds
+    # No rows assigned: the fork shares the parent's list but nothing is assignable.
+    assert sub.todo_items is ctx.todo_items
+    assert sub.todo_assignments is None
     # The fork IS the implementor: the same system prompt, with the submit terminal.
     system = systems[0]
     assert system.startswith('You implement the locked specification')
@@ -4067,7 +4198,8 @@ def test_fork_batch_requires_min_forks_and_is_fork_only(tmp_path: Any) -> None:
 
     async def fake_fork_tool(args: Any, tool_ctx: Any) -> Any:
         state['launches'] += 1
-        claims = tools._fork_claims(args, tool_ctx)
+        parsed = tools._fork_claims(args, tool_ctx)
+        claims = parsed[0] if isinstance(parsed, tuple) else []
         return f'report for {sorted(claims)}', []
 
     with patch.object(tools, 'fork_tool', new=fake_fork_tool):
@@ -4109,7 +4241,7 @@ def test_fork_batch_claim_conflicts_refuse_whole_batch(tmp_path: Any) -> None:
     assert state['launches'] == 0
     followup = mapper.calls[1][-1]['content']
     assert 'a.py is already claimed by another fork' in followup
-    assert 'only 2 valid fork(s) remain after claim conflicts' in followup
+    assert 'only 2 valid fork(s) remain after claim or row conflicts' in followup
 
 
 def test_fork_batch_runs_in_parallel_and_joins_in_order(tmp_path: Any) -> None:
@@ -4125,7 +4257,8 @@ def test_fork_batch_runs_in_parallel_and_joins_in_order(tmp_path: Any) -> None:
         state['launches'] += 1
         await asyncio.sleep(0.02)
         state['active'] -= 1
-        claims = tools._fork_claims(args, tool_ctx)
+        parsed = tools._fork_claims(args, tool_ctx)
+        claims = parsed[0] if isinstance(parsed, tuple) else [args[0]]
         first = sorted(claims)[0]
         transcript = [{'role': 'user', 'content': 'fork instruction'},
                       {'role': 'assistant', 'content': f'fork work on {first}'}]

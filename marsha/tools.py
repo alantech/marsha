@@ -257,10 +257,13 @@ PHASE_CATEGORIES = {
     # reads freely, does read-only git, notes, sandboxed computation, and writes restricted to
     # its claimed files (write_scope). It may run validation: a command scoped to its own files
     # runs in parallel with the sibling forks, while any broader command serializes on the
-    # batch's shared lock (run_lock). No network, no todo list, no review-request, no punt, and
-    # no fork (no recursion). Terminates with `$ submit` (completion_mode='submit').
+    # batch's shared lock (run_lock). It shares the parent's checklist and may complete the
+    # rows the parent assigned via --todos (todo_assignments), but cannot add rows or reject
+    # findings (those stay the parent's: the fork states objections in its $ submit report).
+    # No network, no review-request, no punt, and no fork (no recursion). Terminates with
+    # `$ submit` (completion_mode='submit').
     'fork': {CATEGORY_COMPUTATION, CATEGORY_READ, CATEGORY_GIT,
-             CATEGORY_NOTES, CATEGORY_WRITE, CATEGORY_RUN},
+             CATEGORY_NOTES, CATEGORY_WRITE, CATEGORY_RUN, CATEGORY_TODO},
 }
 
 # A fake-terminal handler: takes the parsed args (and, for paginating commands, a `page=`
@@ -424,6 +427,12 @@ class ToolContext:
     # inside this set is "scoped" and runs in parallel with the sibling forks instead of
     # taking the lock.
     run_scope: frozenset[str] | None = None
+    # Set on a fork's sub-context: the checklist row ids the parent assigned to this fork via
+    # the fork command's --todos flag. The fork shares the parent's live todo_items list (the
+    # parent is suspended while a fork batch runs, so the siblings' disjoint assignments are
+    # the list's only writers) and todo_tool lets it complete only these rows; None (no flag)
+    # means no rows are assignable.
+    todo_assignments: frozenset[int] | None = None
     # The sibling list for the current fork batch (set by the dispatch preflight): the
     # subtasks and claimed files of every fork in the batch, in issue order. Each fork's seed
     # instruction carries it so a fork knows what its siblings are working on.
@@ -2660,14 +2669,17 @@ def format_todo_list(ctx: ToolContext) -> str:
 
 
 async def todo_tool(args: list[str], ctx: ToolContext | None = None) -> str:
-    """Manage the diff implementor's persistent task list."""
-    if ctx is None or not ctx.phase.startswith('implement'):
+    """Manage the diff implementor's persistent task list (a fork: only its assigned rows)."""
+    if ctx is None or not (ctx.phase.startswith('implement') or ctx.phase == 'fork'):
         return 'error: todo is available only to the diff implementor.'
     if not args:
         return ('error: todo needs `add "task"`, `complete <id>`, or '
                 '`reject <id> "<reason>"`.')
     operation = args[0].strip().lower()
     if operation == 'add':
+        if ctx.phase == 'fork':
+            return ('error: a fork cannot add rows to the shared checklist; the parent owns '
+                    'the list. Note subtask progress in your $ submit report instead.')
         text = ' '.join(args[1:]).strip()
         if not text:
             return 'error: todo add needs a non-empty task description.'
@@ -2680,12 +2692,26 @@ async def todo_tool(args: list[str], ctx: ToolContext | None = None) -> str:
             item_id = int(args[1])
         except ValueError:
             return f'error: todo id must be an integer, got {args[1]!r}.'
+        if ctx.phase == 'fork':
+            # A fork completes only the rows its parent assigned: its work is audited at
+            # the join, and rows outside its assignment are a sibling's or the parent's.
+            if not ctx.todo_assignments:
+                return ('error: this fork was not assigned any checklist rows; the parent '
+                        'assigns rows with --todos <ids> in the fork command')
+            if item_id not in ctx.todo_assignments:
+                assigned = ', '.join(str(rid) for rid in sorted(ctx.todo_assignments))
+                return (f'error: todo {item_id} is not assigned to this fork; your assigned '
+                        f'rows are: {assigned}')
         matched = next((entry for entry in ctx.todo_items if entry.id == item_id), None)
         if matched is None:
             return f'error: no todo item has id {item_id}.'
         matched.completed = True
         return f'completed todo {matched.id}: {matched.text}\n{format_todo_list(ctx)}'
     if operation == 'reject':
+        if ctx.phase == 'fork':
+            return ('error: a fork cannot reject a review finding; if you believe the finding '
+                    'is invalid, state your objection and its reasoning in your $ submit '
+                    'report — the parent records the rejection after auditing your work')
         if len(args) < 3:
             return ('error: todo reject needs a task id and a non-empty reason, e.g. '
                     '`$ todo reject 3 "the locked spec requires this behavior (spec §4)"`. '
@@ -2843,21 +2869,54 @@ MIN_FORKS = 3
 FORK_JOIN_RESULT_LIMIT = 1500
 
 
-def _fork_claims(args: list[str], ctx: ToolContext) -> list[str] | str:
-    # Parse `fork <path...> "subtask"` into working-tree-relative claim paths (the same `rel`
-    # form the write tools use for write_scope). The final argument is the subtask — a quoted
-    # string or a literal block — and every argument before it is a file path. Returns the
-    # claim list on success or an error string.
+def _fork_todo_ids(args: list[str], ctx: ToolContext) -> (
+        tuple[frozenset[int] | None, list[str]] | str):
+    # Extract the optional `--todos <id,id,...>` flag (a file-path position, anywhere before
+    # the quoted subtask) into the set of checklist rows the fork may complete, validating
+    # each id against the parent's live list. Returns (assigned, remaining path args) or an
+    # error string.
+    paths = list(args[:-1])
+    if '--todos' not in paths:
+        return None, paths
+    idx = paths.index('--todos')
+    if idx + 1 >= len(paths):
+        return 'error: --todos needs a comma-separated list of todo ids, e.g. --todos 4,7,12'
+    ids: set[int] = set()
+    for token in paths[idx + 1].split(','):
+        token = token.strip()
+        if not token.isdigit() or int(token) < 1:
+            return f'error: --todos ids must be positive integers, got {token!r}'
+        item = next((entry for entry in ctx.todo_items
+                     if entry.id == int(token)), None)
+        if item is None:
+            return (f'error: no todo item has id {token}; the row must already exist in '
+                    'your checklist')
+        ids.add(int(token))
+    del paths[idx:idx + 2]
+    return frozenset(ids), paths
+
+
+def _fork_claims(args: list[str], ctx: ToolContext) -> (
+        tuple[list[str], frozenset[int] | None] | str):
+    # Parse `fork <path...> [--todos id,id...] "subtask"` into working-tree-relative claim
+    # paths (the same `rel` form the write tools use for write_scope) and the checklist rows
+    # the fork may complete. The final argument is the subtask — a quoted string or a literal
+    # block — and every argument before it is a file path or the --todos flag. Returns
+    # (claims, assigned ids) on success or an error string.
     if len(args) < 2:
         return ('error: fork needs at least one file path and a quoted subtask, '
                 'e.g. $ fork src/foo.py "add retry handling and a regression test"')
     task = str(args[-1])
     if not task.strip():
         return 'error: fork needs a non-empty subtask.'
+    parsed = _fork_todo_ids(args, ctx)
+    if isinstance(parsed, str):
+        return parsed
+    assigned, paths = parsed
     # Unquoted words after the file paths are split into separate arguments, so a
     # single-token final argument behind two or more earlier arguments is an unquoted subtask
     # misparsed as paths.
-    if ' ' not in task and len(args) >= 3:
+    if ' ' not in task and len(paths) >= 2:
         return ('error: the fork subtask must be a single quoted string or a literal '
                 f'block; the final token `{task}` was read as a file path '
                 '(e.g. $ fork src/a.py src/b.py "implement X and test it")')
@@ -2865,14 +2924,14 @@ def _fork_claims(args: list[str], ctx: ToolContext) -> list[str] | str:
     if not root or not os.path.isdir(root):
         return 'error: fork has no working directory.'
     claims: list[str] = []
-    for path in args[:-1]:
+    for path in paths:
         resolved = _resolve_write_target(root, path, 'fork')
         if isinstance(resolved, str):
             return resolved
         _, rel = resolved
         if rel not in claims:
             claims.append(rel)
-    return claims
+    return claims, assigned
 
 
 _FORK_TOOL_BLOCK_RE = re.compile(
@@ -2942,8 +3001,9 @@ async def fork_tool(args: list[str],
     sandboxed computation), its writes are confined to its claimed files (write_scope), and it
     may run validation — a command scoped to its own files runs in parallel with the sibling
     forks, while any broader command serializes on the batch's shared lock. It has no network,
-    no todo list, no review-request, no punt, and cannot fork again. It terminates with
-    `$ submit` (completion_mode='submit').
+    It shares the parent's checklist and may complete the rows the parent assigned via
+    --todos (never add rows or reject findings); it has no network, no review-request, no
+    punt, and cannot fork again. It terminates with `$ submit` (completion_mode='submit').
 
     Returns (report, transcript): the report is the fork's submit payload prefixed with its
     claimed files (or an error string when the fork failed), and the transcript is the fork's
@@ -2953,9 +3013,10 @@ async def fork_tool(args: list[str],
     (enforced by run_with_tools' dispatch preflight)."""
     if ctx is None:
         return 'error: fork needs an implementor context.', []
-    claims = _fork_claims(args, ctx)
-    if isinstance(claims, str):
-        return claims, []
+    parsed = _fork_claims(args, ctx)
+    if isinstance(parsed, str):
+        return parsed, []
+    claims, todo_ids = parsed
     task = str(args[-1])
     sub_ctx = ToolContext(
         phase='fork',
@@ -2974,6 +3035,10 @@ async def fork_tool(args: list[str],
         completion_mode='submit',
         run_lock=ctx.fork_batch_lock,
         run_scope=frozenset(claims),
+        # The fork works the parent's live checklist (the parent is suspended for the
+        # batch, so this is safe) and may complete only its assigned rows.
+        todo_items=ctx.todo_items,
+        todo_assignments=todo_ids,
     )
     # A fork IS the implementor: the same system prompt (with the fork's own tool
     # instructions) and the same repository orientation as the parent. Imported lazily:
@@ -2995,6 +3060,24 @@ async def fork_tool(args: list[str],
         system += (f'\nCommands you may run in this repository '
                    f'(whitelisted; anything else is refused):\n{cmd_lines}\n')
     files_block = '\n'.join(f'- `{c}`' for c in claims)
+    if todo_ids:
+        rows_block = '\n'.join(
+            f'- {item.id}. ({item.source}) {item.text}'
+            for item in ctx.todo_items if item.id in todo_ids)
+        rows_section = ('## Your checklist rows (the only todo rows you may complete)\n'
+                        + rows_block + '\n\n')
+        todo_rule = (
+            '- Complete your assigned checklist rows with `todo complete <id>` as you finish '
+            'them; you cannot complete other rows, add rows, or reject findings. If you '
+            'believe an assigned finding is invalid, state your objection and its reasoning '
+            'in your $ submit report — the parent records the rejection after auditing '
+            'your work.\n')
+    else:
+        rows_section = ''
+        todo_rule = (
+            '- You cannot add todo rows or reject findings: if you believe a review finding '
+            'is invalid, state your objection and its reasoning in your $ submit report '
+            '— the parent records the rejection after auditing your work.\n')
     instruction = (
         'You are a fork of the implementor: a concurrent copy of this agent, spawned to work '
         'one independent subtask in parallel with the sibling forks. The conversation above is '
@@ -3002,6 +3085,7 @@ async def fork_tool(args: list[str],
         'background reading. The sibling forks are editing other files in the same tree right '
         'now; their work is not visible to you until the join.\n\n'
         f'## Your subtask\n{task}\n\n'
+        f'{rows_section}'
         f'## Your file scope (the only files you may modify)\n{files_block}\n\n'
         f'{ctx.fork_siblings}\n'
         'Rules:\n'
@@ -3013,6 +3097,7 @@ async def fork_tool(args: list[str],
         'validation once, near the end.\n'
         '- Failures in files outside your scope are your siblings\' in-flight work; do not '
         'fix them.\n'
+        f'{todo_rule}'
         '- When you submit, your conversation is joined back into the shared history in front '
         'of the parent (you, after the join) — keep every command in service of the subtask.\n\n'
         'When your work is complete, end with `$ submit '
@@ -3259,16 +3344,18 @@ def agnostic_tool_commands(ctx: ToolContext | None = None) -> dict[str, ToolComm
                             lambda args, _c=ctx: punt_tool(args, _c)),
         'fork': ToolCommand(
             'fork', CATEGORY_FORK,
-            '$ fork <path> [path...] "subtask"',
+            '$ fork <path> [path...] [--todos id,id...] "subtask"',
             'fork yourself to work one independent subtask on a disjoint file set in '
             'parallel: the fork starts from your complete transcript and is a copy of you; '
             'batch 3-5 fork commands in one turn (at least 3 — one or two is doing it '
             'yourself), their file sets must be disjoint and the batch must contain only '
-            'fork commands; each fork reads freely, writes only its claimed files, may run '
-            'validation (commands scoped to its own files run in parallel, broader commands '
-            'serialize on a shared lock), and its transcript is joined back into this '
-            'conversation in the order the forks were issued — then audit it and validate '
-            'the integrated tree',
+            'fork commands; optionally pin the checklist rows the fork should fix and mark '
+            'off with --todos (it may complete only those, and each row goes to at most one '
+            'fork per batch); each fork reads freely, writes only its claimed files, may '
+            'run validation (commands scoped to its own files run in parallel, broader '
+            'commands serialize on a shared lock), and its transcript is joined back into '
+            'this conversation in the order the forks were issued — then audit it and '
+            'validate the integrated tree',
             lambda args, _c=ctx: fork_tool(args, _c)),
     }
     if review_submission_enabled(ctx):
@@ -4483,26 +4570,42 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                         preflight_errors[i] = (
                             'error: a fork batch contains only fork commands; issue this '
                             'command before or after the fork batch')
-                # Dispatch invariant, checked before any fork launches: claims within the
-                # batch must be disjoint, so no two forks edit the same file.
+                # Dispatch invariants, checked before any fork launches: claims within the
+                # batch must be disjoint (no two forks edit the same file), and assigned todo
+                # rows must be disjoint too (no two forks work the same checklist row — the
+                # finding-level analogue of the file-claim rule, which also pins each fork's
+                # subtask scope to its rows, not just its files).
                 claimed: dict[str, int] = {}
-                batch: list[tuple[str, list[str]]] = []
+                assigned_rows: dict[int, int] = {}
+                batch: list[tuple[str, list[str], frozenset[int] | None]] = []
                 for i in fork_idx:
-                    claims = _fork_claims(pending_cmds[i].args, ctx)
-                    if isinstance(claims, str):
-                        preflight_errors[i] = claims
+                    parsed = _fork_claims(pending_cmds[i].args, ctx)
+                    if isinstance(parsed, str):
+                        preflight_errors[i] = parsed
                         continue
-                    # Claims are all-or-nothing: a refused fork must not leave a partial claim
-                    # behind that starves a later, valid one.
+                    claims, todo_ids = parsed
+                    # Claims and row assignments are all-or-nothing: a refused fork must not
+                    # leave a partial claim or assignment behind that starves a later, valid
+                    # one.
                     conflict = next((rel for rel in claims if rel in claimed), None)
+                    row_conflict = (
+                        next((rid for rid in todo_ids if rid in assigned_rows), None)
+                        if todo_ids else None)
                     if conflict is not None:
                         preflight_errors[i] = (
                             f'error: {conflict} is already claimed by another fork in this '
                             'batch; file sets must be disjoint, so this fork was not launched')
+                    elif row_conflict is not None:
+                        preflight_errors[i] = (
+                            f'error: todo {row_conflict} is already assigned to another fork '
+                            'in this batch; each checklist row must belong to exactly one '
+                            'fork, so this fork was not launched')
                     else:
                         for rel in claims:
                             claimed[rel] = i
-                        batch.append((str(pending_cmds[i].args[-1]), claims))
+                        for rid in (todo_ids or ()):
+                            assigned_rows[rid] = i
+                        batch.append((str(pending_cmds[i].args[-1]), claims, todo_ids))
                 launch_idx = [i for i in fork_idx if i not in preflight_errors]
                 if launch_idx and len(launch_idx) < MIN_FORKS:
                     # Claim conflicts shrank the batch below the minimum: a 2-fork batch is
@@ -4510,14 +4613,16 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                     for i in launch_idx:
                         preflight_errors[i] = (
                             f'error: only {len(launch_idx)} valid fork(s) remain after claim '
-                            f'conflicts; fork needs at least {MIN_FORKS} in one batch — '
-                            're-split the work with disjoint file sets')
+                            f'or row conflicts; fork needs at least {MIN_FORKS} in one '
+                            f'batch — re-split the work with disjoint file sets and rows')
                     launch_idx = []
                     batch = []
                 if launch_idx:
                     # Sibling context for each fork's seed instruction, in issue order.
                     lines = [f'- {task} — files: {", ".join(f"`{c}`" for c in cs)}'
-                             for task, cs in batch]
+                             + (f' — todos: {", ".join(str(rid) for rid in sorted(ids))}'
+                                if ids else '')
+                             for task, cs, ids in batch]
                     ctx.fork_siblings = ('## The forks in this batch (you are one of them)\n'
                                          + '\n'.join(lines))
                     # The batch's shared run lock: a fork's unscoped `run` command serializes
