@@ -1538,10 +1538,10 @@ async def _run_review_loop(
                         f'{len(active)} open finding(s); implementing one repair batch')
         # Snapshot the rejections already on record, so this cycle's entry records only the
         # rejections made in THIS repair (a defended item re-rejected with a new reason counts;
-        # a stale rejection on a settled item must not leak into the new entry).
-        rejected_before = {item.key: item.rejection_reason
-                           for item in impl_ctx.todo_items
-                           if item.key is not None and item.rejected}
+        # a stale rejection on a settled item must not leak into the new entry). Read from the
+        # durable rejection log, not the todo items: a `$ finished` inside the repair clears
+        # rejected items (they count as complete), so the items are not reliably readable here.
+        rejected_before = dict(impl_ctx.rejection_log)
         try:
             await _run_implementor(
                 impl_ctx,
@@ -1572,9 +1572,8 @@ async def _run_review_loop(
         closed_rejections = {fid: closed_reasons[fid] for fid in closed_ids}
         review_history.append((
             list(panel_findings) + list(closed_this_cycle),
-            {item.key: item.rejection_reason for item in impl_ctx.todo_items
-             if item.key is not None and item.source == 'review' and item.rejected
-             and rejected_before.get(item.key) != item.rejection_reason}
+            {key: reason for key, reason in impl_ctx.rejection_log.items()
+             if rejected_before.get(key) != reason}
             | closed_rejections))
         del review_history[:-REVIEW_HISTORY_CYCLES]
         previous = active

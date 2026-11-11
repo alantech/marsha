@@ -2179,3 +2179,66 @@ def test_review_loop_per_role_defaults_follow_role_defaults() -> None:
     assert impl_calls == [('test-model', 'xhigh')]
     assert panel.await_args is not None
     assert panel.await_args.kwargs['reasoning_effort'] == REVIEW_REASONING_EFFORT
+
+
+def test_review_loop_rejections_survive_finished_clear_into_history_and_adjudication() -> None:
+    # The implementor rejects a panel finding, then a successful `$ finished` clears the
+    # completed todo rows (a rejection counts as complete). The rejection must still reach
+    # the reviewers' history for the next gate as a "rejected" disposition, and the harness
+    # must see it: when the panel re-raises the rejected thread, it is escalated to the
+    # spec adjudicator with the rejection reason. (Run-59 lost the items to the clear, so
+    # every history entry read "addressed" and the adjudicator never fired.)
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    finding: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                        'location': 'a.py:1', 'desc': 'fix the retry install', 'support': ''}
+    # The panel re-raises the same thread under a fresh label (the label churn seen in
+    # real runs); thread identity, not the label, must match it to the rejection.
+    re_raised: Finding = {'name': 'Sage', 'label': 'A2', 'severity': 'MAJOR',
+                          'location': 'a.py:1', 'desc': 'fix the retry install',
+                          'support': ''}
+    reason = 'the locked spec requires the install on every retry'
+    panel = AsyncMock(side_effect=[[finding], [re_raised]])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    adjudicate = AsyncMock(return_value=('close', 'the spec supports the rejection'))
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, model: str,
+                               max_failures: int, debug: bool, **kwargs: Any) -> str:
+        item = next(entry for entry in ctx.todo_items if entry.key == 'Sage-A1')
+        tools.reject_todo_item(ctx, item.id, reason)
+        # Simulate the successful `$ finished` inside the repair: every row is complete
+        # (the rejection counts as complete), so the checkpoint clear wipes the list.
+        assert tools.clear_completed_todo_checkpoint(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated), \
+         patch.object(diff, 'adjudicate_rejected_finding', new=adjudicate):
+        clean, remaining, _ = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 2))
+
+    # The close verdict settles the re-raised thread, so the run ends clean.
+    assert clean and remaining == []
+    # The clear really did wipe the items: the durable log is the only surviving record.
+    assert ctx.todo_items == [] and ctx.todo_checkpoint_complete
+    assert ctx.rejection_log == {'Sage-A1': reason}
+    # The cycle-1 history entry (received by the second gate) carries the rejection,
+    # not "addressed".
+    gate2_history = panel.await_args_list[1].kwargs['review_history']
+    assert gate2_history == [([finding], {'Sage-A1': reason})]
+    # And the re-raised thread was escalated to the spec adjudicator with the reason.
+    assert adjudicate.await_args is not None
+    assert adjudicate.await_args.args[1] == finding
+    assert adjudicate.await_args.args[2] == reason
+    assert adjudicate.await_args.args[3] == re_raised
