@@ -870,12 +870,59 @@ def test_reviewer_history_block_shows_state_and_dispositions() -> None:
     assert '- [Rosa-B2] MINOR b.py:9 - second issue' in block
     assert '- [Rosa-C3] MAJOR c.py:1 - third issue' in block
     assert 'Disposition: addressed by the implementor' in block
-    assert ('rejected by the implementor (not re-raised, settled) — '
+    assert ('rejected by the implementor (not re-raised in a later cycle, settled) — '
             '"the spec requires this behavior"') in block
     contested = diff._reviewer_history_block(
         [([b2], {'Rosa-B2': 'the spec requires this behavior'}), ([b2], {})])
     assert ('rejected by the implementor (re-raised in a later cycle, '
             'still contested) — "the spec requires this behavior"') in contested
+
+
+def test_reviewer_history_block_status_identity_and_neutral_newest() -> None:
+    # Run-60 bug: the status was an exact [Name-Label] match over the 2-cycle window, so a
+    # rejection in the newest cycle always read "not re-raised, settled" (no later cycle in
+    # the window at all) and a re-raise under a fresh label never read "contested". The label
+    # plus the block's "otherwise let it stand" instruction suppressed the re-raises that feed
+    # the adjudicator (run-60: 0 contested of 69 rejected dispositions; 0 adjudications).
+    rejected: Finding = {'name': 'Rosa', 'label': 'E17', 'severity': 'MAJOR',
+                         'location': 'tests/ts.py:734',
+                         'desc': 'the HTTP test expects 404 for a function declared in its own fixture'}
+    fresh_label: Finding = {'name': 'Rosa', 'label': 'A18', 'severity': 'MAJOR',
+                            'location': 'tests/ts.py:734',
+                            'desc': 'the HTTP test expects 404 for a function declared in its own fixture'}
+    other: Finding = {'name': 'Rosa', 'label': 'A19', 'severity': 'MINOR',
+                      'location': 'src/other.py:5', 'desc': 'a different issue elsewhere'}
+    kit: Finding = {'name': 'Kit', 'label': 'B1', 'severity': 'MAJOR',
+                    'location': 'a.py:2', 'desc': "kit's issue"}
+    reason = 'the route exists; the locked spec makes the input error 400'
+    # (1) A re-raise under a fresh label in the next cycle is contested, not settled.
+    contested = diff._reviewer_history_block(
+        [([rejected], {'Rosa-E17': reason}), ([fresh_label], {})])
+    assert 're-raised in a later cycle, still contested' in contested
+    assert 'settled' not in contested
+    # (2) A rejection in the newest cycle is neutral: no gate has run since, so the block
+    #     does not claim "settled" and tells the reviewer that a re-raise escalates.
+    newest = diff._reviewer_history_block([([rejected], {'Rosa-E17': reason})])
+    assert 'not yet tested by a later cycle' in newest
+    assert 'settled' not in newest
+    assert 'escalates it to the spec adjudicator' in newest
+    # (3) A later cycle that ran without re-raising the thread earns "settled".
+    settled = diff._reviewer_history_block(
+        [([rejected], {'Rosa-E17': reason}), ([other], {})])
+    assert 'not re-raised in a later cycle, settled' in settled
+    # (4) Per-reviewer rendering follows the full history: a later cycle the reviewer was
+    #     silent in still settles (Kit raised nothing in cycle 2), and a rejection in the
+    #     newest full cycle is neutral even in a scoped block (the E17 shape from the run).
+    scoped_kit = diff._reviewer_history_block(
+        [([rejected, kit], {'Rosa-E17': reason, 'Kit-B1': "kit's reason"}),
+         ([other], {})], 'Kit')
+    assert '## Cycle 2' not in scoped_kit
+    assert 'not re-raised in a later cycle, settled' in scoped_kit
+    scoped_newest = diff._reviewer_history_block(
+        [([kit], {'Kit-B1': "kit's reason"}),
+         ([rejected], {'Rosa-E17': reason})], 'Rosa')
+    assert 'not yet tested by a later cycle' in scoped_newest
+    assert 'settled' not in scoped_newest
 
 
 def test_reviewer_history_block_shows_harness_closure() -> None:
@@ -949,7 +996,7 @@ def test_review_gate_history_block_is_scoped_to_each_reviewer(tmp_path: Any) -> 
     assert '- [Kit-B1] MAJOR a.py:2 - kit\'s issue' in kit_block
     assert '- [Rosa-A1] MAJOR a.py:1 - rosa\'s issue' not in kit_block
     # The rejection is shown only to the reviewer whose finding was rejected.
-    assert ('rejected by the implementor (not re-raised, settled) — '
+    assert ('rejected by the implementor (not re-raised in a later cycle, settled) — '
             '"kit\'s was rejected"') in kit_block
     assert 'rejected by the implementor' not in rosa_block
 

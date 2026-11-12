@@ -327,14 +327,20 @@ def _findings_block(findings: list[Finding]) -> str:
 
 
 def _reviewer_history_block(
-        history: list[tuple[list[Finding], dict[str, str]]]) -> str:
+        history: list[tuple[list[Finding], dict[str, str]]],
+        reviewer: str | None = None) -> str:
     """The past review cycles for ONE reviewer: its own prior findings with the implementor's
     disposition of each.
 
-    Each entry is (that cycle's findings, the implementor's rejections recorded for it, keyed by
-    finding ID). A rejected finding that a later cycle re-raises is still contested; one that no
-    later cycle re-raises is settled. The block shows state and dispositions only: the reviewer
-    reads the current code itself, and the implementor's process is out of scope.
+    `history` is the full per-cycle history; when `reviewer` is given, only that reviewer's
+    findings are rendered, but cycle numbers and statuses follow the full history (a later
+    cycle the reviewer was silent in still settles its threads). Each entry is (that cycle's
+    findings, the implementor's rejections recorded for it, keyed by finding ID). A rejected
+    finding's status is decided by thread identity, not the churning [Name-Label]: "contested"
+    when a later cycle re-raises the thread, "settled" when a later cycle ran without
+    re-raising it, and neutral ("not yet tested") when the rejection sits in the newest cycle
+    and no gate has run since. The block shows state and dispositions only: the reviewer reads
+    the current code itself, and the implementor's process is out of scope.
     """
     lines: list[str] = [
         '# Previous review cycles',
@@ -348,10 +354,19 @@ def _reviewer_history_block(
         'it now stands.',
     ]
     for index, (findings, rejections) in enumerate(history, 1):
-        later_ids: set[str] = set()
-        for later_findings, _ in history[index:]:
-            for finding in later_findings:
-                later_ids.add(finding_id(finding))
+        if reviewer is not None:
+            # Render only this reviewer's thread, but number and status the cycles from the
+            # full history: a later cycle the reviewer was silent in still settles its
+            # threads, and only a rejection in the newest full cycle is neutral.
+            findings = [f for f in findings if f.get('name') == reviewer]
+            keys = {finding_id(f) for f in findings}
+            rejections = {key: reason for key, reason in rejections.items()
+                          if key in keys}
+        if not findings:
+            continue
+        later_findings: list[Finding] = []
+        for later_cycle, _ in history[index:]:
+            later_findings.extend(later_cycle)
         lines.append('')
         lines.append(f'## Cycle {index}')
         for f in findings:
@@ -361,10 +376,19 @@ def _reviewer_history_block(
                 f"- [{f['name']}-{f['label']}] {f['severity']} {location} - "
                 f"{f['desc'].strip()}")
             if key in rejections:
-                status = ('re-raised in a later cycle, still contested'
-                          if key in later_ids
-                          else 'not re-raised, settled')
                 reason = rejections[key]
+                # Status by thread identity, not the churning [Name-Label]: a re-raise under
+                # a fresh label is still contested (exact-ID matching never saw it, so
+                # run-60 showed 0 contested of 69 rejected dispositions). The newest entry
+                # is neutral: no gate has run since the rejection, so "settled" would read
+                # as a final verdict before any reviewer could contest it, and the re-raise
+                # is exactly what feeds the spec adjudicator.
+                if index == len(history):
+                    status = 'not yet tested by a later cycle'
+                elif any(_same_thread(f, lf) for lf in later_findings):
+                    status = 're-raised in a later cycle, still contested'
+                else:
+                    status = 'not re-raised in a later cycle, settled'
                 if reason.startswith('Closed by the review harness:'):
                     # A harness closure, not an implementor rejection: the finding never reached
                     # the implementor. The reviewer must see that, or it reads the disposition as
@@ -374,9 +398,14 @@ def _reviewer_history_block(
                         'do not re-raise it unless you can re-ground it in code or sources the '
                         'critic has not already seen')
                 else:
-                    lines.append(
-                        f'  Disposition: rejected by the implementor ({status}) — '
-                        f'"{reason}"')
+                    disposition = (f'  Disposition: rejected by the implementor ({status}) — '
+                                   f'"{reason}"')
+                    if index == len(history):
+                        disposition += (' Weigh the reason against the code as it now stands '
+                                        'and re-raise the thread if the issue is still there: '
+                                        'a re-raise of a rejected finding is what escalates it '
+                                        'to the spec adjudicator.')
+                    lines.append(disposition)
             else:
                 lines.append('  Disposition: addressed by the implementor')
                 refutation = str(f.get('refutation', '') or '').strip()
@@ -1224,19 +1253,16 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
     # history and not the implementor's process.
     prior_block_by_number: dict[int, str] = {}
     prior_labels_by_number: dict[int, set[str]] = {}
+    full_history = review_history or []
     for name, number in reviewer_numbers.items():
-        own: list[tuple[list[Finding], dict[str, str]]] = []
-        for cycle_findings, rejections in (review_history or []):
-            mine = [f for f in cycle_findings if f.get('name') == name]
-            if mine:
-                keys = {finding_id(f) for f in mine}
-                own.append(
-                    (mine, {key: reason for key, reason in rejections.items()
-                            if key in keys}))
-        if own:
-            prior_block_by_number[number] = _reviewer_history_block(own)
-            prior_labels_by_number[number] = {
-                f['label'] for own_findings, _ in own for f in own_findings}
+        own_labels = {f['label'] for cycle_findings, _ in full_history
+                      for f in cycle_findings if f.get('name') == name}
+        if own_labels:
+            # The block renders only this reviewer's findings but follows the full history:
+            # a later cycle the reviewer was silent in still settles its threads, and only
+            # a rejection in the newest cycle is neutral.
+            prior_block_by_number[number] = _reviewer_history_block(full_history, name)
+            prior_labels_by_number[number] = own_labels
     tool_ctx = tools.ToolContext(
         phase='review', workdir=cwd, notes=[], require_evidence=True,
         base_ref=base_ref, working_tree=True, no_network=no_network)
