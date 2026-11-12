@@ -7,6 +7,9 @@ from marsha.utils import write_file
 
 # Price per 1024 tokens (input, output), matched by longest model name prefix
 PRICING_MODEL: dict[str, tuple[float, float]] = {
+    'gpt-6-astra': (0.009765625, 0.048828125),
+    'gpt-6.1-sol': (0.001953125, 0.009765625),
+    'gpt-6.1-terra': (0.0009765625, 0.0048828125),
     'gpt-6-luna': (0.00009765625, 0.00048828125),
     'gpt-6-sol': (0.001953125, 0.009765625),
     'gpt-5.6-terra': (0.001953125, 0.01171875),
