@@ -38,13 +38,68 @@ def price_known(model: str) -> bool:
     return any(model.startswith(prefix) for prefix in PRICING_MODEL)
 
 
-# Prompt-cache economics, as a multiplier on the model's base input price. OpenAI caches
+# Prompt-cache economics, as multipliers on the model's base input price. OpenAI caches
 # request prefixes automatically (no markers) and bills the cached portion of prompt_tokens
-# at 50% of the base input price. Anthropic requires explicit cache_control breakpoints;
+# at a per-model documented fraction of the base input price (gpt-6-luna and gpt-6-astra:
+# 10%; gpt-6.1-sol and gpt-6.1-terra: 5%), with cache writes at 1.25x. Models without a
+# documented cached rate fall back to a conservative default that over-estimates rather
+# than under-estimates spend. Anthropic requires explicit cache_control breakpoints;
 # cached reads bill at 0.1x and cache creation (the write of a new entry) at 1.25x.
-OPENAI_CACHED_INPUT_MULTIPLIER = 0.5
+OPENAI_CACHED_INPUT_MULTIPLIER: dict[str, float] = {
+    'gpt-6-luna': 0.1,
+    'gpt-6-astra': 0.1,
+    'gpt-6.1-sol': 0.05,
+    'gpt-6.1-terra': 0.05,
+}
+OPENAI_CACHED_INPUT_DEFAULT = 0.5
+OPENAI_CACHE_WRITE_MULTIPLIER = 1.25
 ANTHROPIC_CACHE_READ_MULTIPLIER = 0.1
 ANTHROPIC_CACHE_WRITE_MULTIPLIER = 1.25
+
+
+# OpenAI long-context surcharge, by model prefix: a prompt with more than the threshold
+# input tokens prices the FULL request at 2x the input and cached rates and 1.5x output.
+LONG_CONTEXT_THRESHOLD: dict[str, int] = {
+    'gpt-6-luna': 272_000,
+    'gpt-6-astra': 272_000,
+    'gpt-6.1-sol': 272_000,
+    'gpt-6.1-terra': 272_000,
+}
+LONG_CONTEXT_INPUT_MULTIPLIER = 2.0
+LONG_CONTEXT_OUTPUT_MULTIPLIER = 1.5
+
+
+def _cached_input_multiplier(model: str) -> float:
+    """The documented OpenAI cached-input fraction for a model, longest prefix first,
+    falling back to the conservative default for models without a documented rate."""
+    best: str | None = None
+    for prefix in OPENAI_CACHED_INPUT_MULTIPLIER:
+        if model.startswith(prefix) and (best is None or len(prefix) > len(best)):
+            best = prefix
+    if best is None:
+        return OPENAI_CACHED_INPUT_DEFAULT
+    return OPENAI_CACHED_INPUT_MULTIPLIER[best]
+
+
+def _long_context_threshold(model: str) -> int | None:
+    best: str | None = None
+    for prefix in LONG_CONTEXT_THRESHOLD:
+        if model.startswith(prefix) and (best is None or len(prefix) > len(best)):
+            best = prefix
+    return LONG_CONTEXT_THRESHOLD[best] if best is not None else None
+
+
+def long_context_multipliers(model: str, prompt_tokens: int) -> tuple[float, float]:
+    """(input, output) price multipliers for one request. OpenAI prices the full request
+    at 2x input and cached rates and 1.5x output when the prompt exceeds the model's
+    documented long-context threshold; below it, for models without a documented
+    threshold, and on Anthropic, both multipliers are 1.0."""
+    if resolve_provider() == 'anthropic':
+        return (1.0, 1.0)
+    threshold = _long_context_threshold(model)
+    if threshold is None or prompt_tokens <= threshold:
+        return (1.0, 1.0)
+    return (LONG_CONTEXT_INPUT_MULTIPLIER, LONG_CONTEXT_OUTPUT_MULTIPLIER)
 
 
 def usage_cache_slices(usage: Any) -> tuple[int, int]:
@@ -61,20 +116,33 @@ def usage_cache_slices(usage: Any) -> tuple[int, int]:
 
 def input_cost(model: str, prompt_tokens: int, cached_tokens: int = 0,
                cache_write_tokens: int = 0) -> float:
-    """The input-side cost of one response, billing cached tokens at their provider's
-    discounted price. On OpenAI, `prompt_tokens` INCLUDES the cached portion; on Anthropic,
-    the caller passes the true input total (base + cache reads + cache writes) with the
-    cache slices broken out separately."""
+    """The input-side cost of one response, billing cached and cache-write tokens at the
+    provider's documented rates and applying the long-context surcharge. On OpenAI,
+    `prompt_tokens` INCLUDES the cached portion; on Anthropic, the caller passes the true
+    input total (base + cache reads + cache writes) with the cache slices broken out
+    separately. When the provider does not report a cache-write slice (OpenAI's current
+    usage shape), its first-use write cost stays inside the full-price base portion."""
     in_price, _out_price = price_for(model)
+    in_mult, _out_mult = long_context_multipliers(model, prompt_tokens)
     if resolve_provider() == 'anthropic':
         base = max(0, prompt_tokens - cached_tokens - cache_write_tokens)
         billed = (base
                   + cached_tokens * ANTHROPIC_CACHE_READ_MULTIPLIER
                   + cache_write_tokens * ANTHROPIC_CACHE_WRITE_MULTIPLIER)
     else:
-        base = max(0, prompt_tokens - cached_tokens)
-        billed = base + cached_tokens * OPENAI_CACHED_INPUT_MULTIPLIER
-    return billed * in_price / 1024
+        base = max(0, prompt_tokens - cached_tokens - cache_write_tokens)
+        billed = (base
+                  + cached_tokens * _cached_input_multiplier(model)
+                  + cache_write_tokens * OPENAI_CACHE_WRITE_MULTIPLIER)
+    return billed * in_price * in_mult / 1024
+
+
+def completion_cost(model: str, completion_tokens: int,
+                    prompt_tokens: int = 0) -> float:
+    """The output-side cost of one response, with the long-context output surcharge."""
+    _in_price, out_price = price_for(model)
+    _in_mult, out_mult = long_context_multipliers(model, prompt_tokens)
+    return completion_tokens * out_price * out_mult / 1024
 
 
 class ModelStats:
@@ -104,12 +172,12 @@ class StageStats:
             ms = self.models.get(r.model)
             if ms is None:
                 ms = self.models[r.model] = ModelStats(r.model, 0, 0, 0, 0, 0)
-            _in_price, out_price = price_for(r.model)
             cached, cache_write = usage_cache_slices(usage)
             ms.input_tokens += usage.prompt_tokens
             ms.input_cost += input_cost(r.model, usage.prompt_tokens, cached, cache_write)
             ms.output_tokens += usage.completion_tokens
-            ms.output_cost += usage.completion_tokens * out_price / 1024
+            ms.output_cost += completion_cost(r.model, usage.completion_tokens,
+                                              usage.prompt_tokens)
             ms.total_cost = ms.input_cost + ms.output_cost
 
 
@@ -256,7 +324,7 @@ def record_usage(model: str, prompt_tokens: int, completion_tokens: int,
     _global_cached_tokens += cached_tokens
     _global_cache_write_tokens += cache_write_tokens
     _global_cost += (input_cost(model, prompt_tokens, cached_tokens, cache_write_tokens)
-                     + completion_tokens * price_for(model)[1] / 1024)
+                     + completion_cost(model, completion_tokens, prompt_tokens))
 
 
 def global_cost() -> float:
