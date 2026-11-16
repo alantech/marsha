@@ -74,8 +74,8 @@ def _git_out(p: str, *args: str) -> str:
 def test_implementor_system_prompt_covers_checklist_and_response_protocol() -> None:
     prompt = diff.IMPL_SYSTEM_PROMPT
     assert 'every todo item is implemented and tested' in prompt
-    assert 'short progress sentence before issuing tools' in prompt
-    assert 'Never add prose or ellipses after a tool command' in prompt
+    assert 'short progress sentence before issuing a tool' in prompt
+    assert 'Never add prose, an ellipsis, or a status glyph after a tool command' in prompt
     assert '... (or any other trailing text)' not in prompt
     assert 'Two incomplete finish attempts are bounced; a third incomplete attempt stops' in prompt
     assert 'Do not stop until every specification requirement' in prompt
@@ -1422,7 +1422,8 @@ def test_implementor_completion_instruction_uses_finished_marker() -> None:
     assert 'incomplete `$ finished` is rejected' in diff.IMPL_SYSTEM_PROMPT
     assert 'Use `$ todo list`' not in diff.IMPL_SYSTEM_PROMPT
     assert 'Valid:' in diff.IMPL_SYSTEM_PROMPT
-    assert 'Never add prose or ellipses after a tool command' in diff.IMPL_SYSTEM_PROMPT
+    assert ('Never add prose, an ellipsis, or a status glyph after a tool command'
+            in diff.IMPL_SYSTEM_PROMPT)
     assert '... (or any other trailing text)' not in diff.IMPL_SYSTEM_PROMPT
     assert 'stop issuing commands' not in diff.IMPL_SYSTEM_PROMPT
 

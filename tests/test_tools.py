@@ -330,6 +330,73 @@ def test_todo_tool_reject_refuses_own_tasks_and_empty_reasons() -> None:
         commands, 'todo', ['reject', '3', 'known flake, passes in isolation']))
 
 
+def test_todo_complete_and_reject_take_multiple_ids() -> None:
+    # One command per turn: several checklist rows are closed in ONE command. `complete`
+    # takes every id after the verb; `reject` takes the leading integer ids and treats
+    # everything after them as the shared reason. Both are all-or-nothing: one invalid
+    # id refuses the whole command and changes nothing.
+    ctx = tools.ToolContext(phase='implement')
+    commands = tools.build_commands(ctx)
+    for text in ('Build the CLI', 'Test the CLI', 'Write the docs'):
+        tools.add_todo_item(ctx, text)
+    tools.add_todo_item(ctx, '[Review-A1] MAJOR src/cli.py:1: handle empty args',
+                        source='review', key='Review-A1')
+    tools.add_todo_item(ctx, '[Review-B2] MINOR src/x.py:2: y',
+                        source='review', key='Review-B2')
+    out = asyncio.run(tools.execute_command(commands, 'todo', ['complete', '1', '2']))
+    assert 'completed todo 1: Build the CLI' in out
+    assert 'completed todo 2: Test the CLI' in out
+    assert '3 pending; 2 completed.' in out
+    # An id that does not exist refuses the WHOLE command: the good ids are not completed.
+    bad = asyncio.run(tools.execute_command(commands, 'todo', ['complete', '3', '99']))
+    assert 'no todo item has id 99' in bad
+    assert not ctx.todo_items[2].completed
+    out = asyncio.run(tools.execute_command(commands, 'todo', ['complete', 'x']))
+    assert out.startswith('error:') and 'integer' in out
+    # reject: leading integer args are ids, the remainder is the shared reason.
+    out = asyncio.run(tools.execute_command(
+        commands, 'todo', ['reject', '4', '5', 'the spec requires both behaviors']))
+    assert 'rejected todo 4' in out and 'rejected todo 5' in out
+    for item in (ctx.todo_items[3], ctx.todo_items[4]):
+        assert item.completed and item.rejected
+        assert item.rejection_reason == 'the spec requires both behaviors'
+    # All-or-nothing: own-task or missing id refuses before any row changes.
+    bad = asyncio.run(tools.execute_command(
+        commands, 'todo', ['reject', '3', '4', 'x']))
+    assert 'your own task' in bad
+    assert ctx.todo_items[3].rejection_reason == 'the spec requires both behaviors'
+    bad = asyncio.run(tools.execute_command(
+        commands, 'todo', ['reject', '4', '99', 'x']))
+    assert 'no todo item has id 99' in bad
+    assert ctx.todo_items[3].rejection_reason == 'the spec requires both behaviors'
+    # No ids at all, or ids without a reason, is still an error.
+    assert asyncio.run(tools.execute_command(
+        commands, 'todo', ['reject', 'the spec requires it'])).startswith('error:')
+    assert 'reason' in asyncio.run(tools.execute_command(
+        commands, 'todo', ['reject', '4', '5']))
+
+
+def test_todo_complete_multi_id_is_scoped_to_fork_assignments() -> None:
+    # A fork completes only the rows its parent assigned; a multi-id command is checked
+    # against the whole assignment, all-or-nothing.
+    ctx = tools.ToolContext(phase='fork')
+    ctx.todo_assignments = frozenset({1, 2})
+    for text in ('Row one', 'Row two', 'Row three'):
+        tools.add_todo_item(ctx, text)
+    commands = tools.build_commands(ctx)
+    out = asyncio.run(tools.execute_command(commands, 'todo', ['complete', '1', '2']))
+    assert 'completed todo 1: Row one' in out
+    assert 'completed todo 2: Row two' in out
+    assert '1 pending' in out
+    bad = asyncio.run(tools.execute_command(commands, 'todo', ['complete', '3']))
+    assert 'todo 3 is not assigned to this fork' in bad
+    assert 'your assigned rows are: 1, 2' in bad
+    bad = asyncio.run(tools.execute_command(commands, 'todo', ['complete', '3', '99']))
+    assert 'todos 3, 99 are not assigned' in bad
+    assert 'your assigned rows are: 1, 2' in bad
+    assert not ctx.todo_items[2].completed
+
+
 def test_execute_command_forwards_page_only_to_paged_handlers() -> None:
     # execute_command forwards `page` only to a command that paginates (accepts_page); other
     # handlers are called with no page kwarg, so they never see it.
@@ -473,6 +540,43 @@ def test_read_file_range_rejects_bad_ranges_and_git_metadata(tmp_path: Any) -> N
         'error: path')
     assert asyncio.run(tools.read_file_range(['.GIT/config', '1..2'], ctx)).startswith(
         'error: read-file cannot read Git metadata')
+
+
+def test_read_file_range_multiple_paths(tmp_path: Any) -> None:
+    # One command reads several files (the one-command-per-turn protocol): each section
+    # is headed by its path and numbered from its own line 1; the range applies to each.
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    (repo / 'a.py').write_text('a1\na2\na3\na4\n')
+    (repo / 'b.py').write_text('b1\nb2\n')
+    result = asyncio.run(tools.read_file_range(
+        ['a.py', 'b.py', '1..3'], tools.ToolContext(workdir=str(repo))))
+    assert ('Contents of a.py (requested lines 1-3):\n'
+            '1: a1\n2: a2\n3: a3\n\n'
+            'Contents of b.py (requested lines 1-3):\n'
+            '1: b1\n2: b2') == result
+    # A range past the end of one file reads what exists there; a range entirely past the
+    # end of a SHORT file is a per-file note while the other files still return.
+    (repo / 'c.py').write_text('c1\n')
+    result = asyncio.run(tools.read_file_range(
+        ['c.py', 'a.py', '1..2'], tools.ToolContext(workdir=str(repo))))
+    assert result.startswith('Contents of c.py')
+    assert '1: c1\n\nContents of a.py' in result
+    (repo / 'short.py').write_text('s1\n')
+    result = asyncio.run(tools.read_file_range(
+        ['a.py', 'short.py', '3..5'], tools.ToolContext(workdir=str(repo))))
+    assert not result.startswith('error:')
+    assert ('Contents of a.py (requested lines 3-5):\n3: a3\n4: a4') in result
+    assert '[short.py]: requested line 3 is past the end of short.py (1 lines)' in result
+    # A missing file is reported per file; when EVERY file fails the result is an error.
+    result = asyncio.run(tools.read_file_range(
+        ['a.py', 'missing.py', '1..2'], tools.ToolContext(workdir=str(repo))))
+    assert result.startswith('Contents of a.py')
+    assert '[missing.py]: `missing.py` is not a file in the working tree.' in result
+    result = asyncio.run(tools.read_file_range(
+        ['missing.py', 'nope.py', '1..2'], tools.ToolContext(workdir=str(repo))))
+    assert result.startswith('error:')
+    assert 'missing.py' in result and 'nope.py' in result
 
 
 def test_literal_block_write_content_preserves_backslashes(tmp_path: Any) -> None:
@@ -872,7 +976,7 @@ def test_review_request_includes_untracked_written_files(tmp_path: Any) -> None:
 def test_tool_instructions_lists_phase_tools() -> None:
     gen = tools.tool_instructions(tools.ToolContext('gen', backend=backends.current()))
     assert 'search-dependencies' in gen and 'web-search' in gen and 'calc' in gen
-    assert '$ read-file <path> <start>..<end>' in gen
+    assert '$ read-file <path> [path...] <start>..<end>' in gen
     assert 'not a shell' in gen and 'POSIX utilities' in gen
     assert '⟪⟪⟪' in gen and '⟫⟫⟫' in gen
     assert 'only non-ASCII protocol markers are the exact three-character' in gen
@@ -889,8 +993,8 @@ def test_tool_instructions_lists_phase_tools() -> None:
     assert 'todo list | add' not in implement
     assert 'Review requests are blocked' in implement
     assert 'short progress sentence' in implement
-    assert 'rejects the whole batch' in implement
-    assert 'none of those commands run' in implement
+    assert 'carries exactly one tool command' in implement
+    assert 'pure fork batch' in implement
     assert 'A line that does not begin with `$` is prose and is never executed' in implement
     submit = tools.tool_instructions(
         tools.ToolContext('review', completion_mode='submit'))
@@ -1606,6 +1710,53 @@ def test_run_with_tools_single_call_without_commands() -> None:
     assert len(mapper.calls) == 1
 
 
+def test_two_plain_commands_bounce_and_model_recovers() -> None:
+    # One command per response: a response holding TWO plain commands is a protocol
+    # violation — NEITHER runs — and the model is told the rule and the multi-file /
+    # multi-id mitigations; it then recovers by issuing one command at a time.
+    mapper = ScriptedMapper([
+        '$ list-tree\n$ run pytest -q',
+        '$ list-tree',
+        'The tree is inspected.\n$ finished',
+    ])
+    ctx = tools.ToolContext('gen')
+    with patch.object(tools, 'execute_command', new=AsyncMock(return_value='TREE')) as execute:
+        result = asyncio.run(tools.run_with_tools(mapper, 'Inspect the repository.', ctx))
+
+    assert result == 'The tree is inspected.'
+    assert len(mapper.calls) == 3
+    # Only the recovered single command ran; the batched pair never did.
+    assert execute.await_count == 1
+    assert execute.await_args_list[0].args[1] == 'list-tree'
+    feedback = mapper.calls[1][-1]['content']
+    assert 'PROTOCOL VIOLATION' in feedback
+    assert 'one command per response' in feedback
+    assert 'none of them ran' in feedback
+    assert 'pure fork batch' in feedback
+    assert 'read-file or find-in-file' in feedback
+    assert 'one todo command' in feedback
+    assert '[tool:list-tree]' not in feedback
+    assert '[tool:run]' not in feedback
+    # The recovered turn ran the command normally.
+    assert '[tool:list-tree]' in mapper.calls[2][-1]['content']
+
+
+def test_repeated_multi_command_batches_raise_tool_failure_limit() -> None:
+    # A model that keeps issuing multi-command responses is bounced the allowed number of
+    # times, then the stage fails: the repeated violation is a protocol death, not a loop.
+    two = '$ list-tree\n$ run pytest -q'
+    mapper = ScriptedMapper([two] * (tools.MAX_PROTOCOL_BOUNCES + 1))
+    ctx = tools.ToolContext('gen')
+    with patch.object(tools, 'execute_command', new=AsyncMock(return_value='TREE')) as execute:
+        with pytest.raises(
+                tools.ToolFailureLimitExceeded,
+                match='more than one command'):
+            asyncio.run(tools.run_with_tools(mapper, 'Inspect the repository.', ctx))
+
+    assert len(mapper.calls) == tools.MAX_PROTOCOL_BOUNCES + 1
+    assert execute.await_count == 0
+
+
 def test_submit_completion_mode_returns_payload() -> None:
     mapper = ScriptedMapper([
         f'$ submit {tools.LITERAL_BLOCK_OPEN}\nNO OBJECTIONS\n{tools.LITERAL_BLOCK_CLOSE}'])
@@ -2051,9 +2202,11 @@ def test_implementor_fails_on_third_incomplete_finish_attempt() -> None:
     assert 'attempt 2/3' in mapper.calls[2][-1]['content']
 
 
-def test_trailing_text_rejects_entire_tool_batch_then_retries() -> None:
+def test_trailing_text_rejects_tool_command_then_retries() -> None:
+    # Trailing PROSE (a line with letters) is not salvageable: the command does not run
+    # and the model is told to remove the text after its command.
     mapper = ScriptedMapper([
-        '$ list-tree\n...\n',
+        '$ list-tree\nDone for now.\n',
         'The prior command was rejected; reissuing it.\n$ list-tree',
         'The tree is inspected.\n$ finished',
     ])
@@ -2066,7 +2219,51 @@ def test_trailing_text_rejects_entire_tool_batch_then_retries() -> None:
     assert result == 'The tree is inspected.'
     assert len(mapper.calls) == 3
     assert execute.await_count == 1
-    assert 'None of the commands in your response were run' in mapper.calls[1][-1]['content']
+    assert 'PROTOCOL REJECTION' in mapper.calls[1][-1]['content']
+    assert 'was not run' in mapper.calls[1][-1]['content']
+
+
+def test_trailing_glyph_is_salvaged_not_bounced() -> None:
+    # A standalone non-prose line after the command (an ellipsis, a status glyph like the
+    # one that killed the out63 run) is garbage, not prose: the command runs and the turn
+    # is not bounced.
+    mapper = ScriptedMapper([
+        '$ list-tree\n⏳\n',
+        'The tree is inspected.\n$ finished',
+    ])
+    ctx = tools.ToolContext('implement')
+    task = tools.add_todo_item(ctx, 'Implement and test the requested change.')
+    task.completed = True
+    with patch.object(tools, 'execute_command', new=AsyncMock(return_value='TREE')) as execute:
+        result = asyncio.run(tools.run_with_tools(mapper, 'Implement the spec.', ctx))
+
+    assert result == 'The tree is inspected.'
+    assert len(mapper.calls) == 2
+    assert execute.await_count == 1
+    assert 'PROTOCOL REJECTION' not in mapper.calls[1][-1]['content']
+    assert '[tool:list-tree]' in mapper.calls[1][-1]['content']
+
+
+def test_strip_trailing_garbage_rules() -> None:
+    # Salvage: standalone non-prose lines (no letter or digit) after a complete command.
+    assert tools._strip_trailing_garbage('$ list-tree\n...\n') == '$ list-tree'
+    assert tools._strip_trailing_garbage('$ list-tree\n…') == '$ list-tree'
+    assert tools._strip_trailing_garbage('$ list-tree\n⏳\n') == '$ list-tree'
+    assert tools._strip_trailing_garbage('$ list-tree\n⏳⏳\n') == '$ list-tree'
+    assert tools._strip_trailing_garbage('$ list-tree\n***\n') == '$ list-tree'
+    # Prose or hallucinated words (any letter/digit, ASCII or Unicode) are kept: the turn
+    # bounces and the model is told to remove the trailing text.
+    for text in ('$ list-tree\nDone.\n', '$ list-tree\nwaswo\n',
+                 '$ list-tree\nпож\n', '$ list-tree\n1\n'):
+        assert tools._strip_trailing_garbage(text) == text
+    # A literal-block closing marker is protocol content, never garbage: stripping stops
+    # at the marker, and garbage AFTER the marker is still salvaged around it.
+    marker = tools.LITERAL_BLOCK_CLOSE
+    cmd = f'$ write-file a.py {tools.LITERAL_BLOCK_OPEN}\nx\n{marker}'
+    assert tools._strip_trailing_garbage(cmd + '\n') == cmd + '\n'
+    assert tools._strip_trailing_garbage(cmd + '\n...\n') == cmd
+    # No command at all: nothing to salvage.
+    assert tools._strip_trailing_garbage('no commands here\n⏳\n') == 'no commands here\n⏳\n'
 
 
 def test_run_with_tools_requires_an_answer_before_standalone_finished() -> None:
@@ -3039,6 +3236,80 @@ def test_find_in_file_caches_within_run(tmp_path: Any) -> None:
         out2 = asyncio.run(tools.find_in_file(['failure modes', 'notes.md'], ctx))
     assert out1 == out2
     assert len(calls) == 1
+
+
+def test_find_in_file_searches_multiple_files(tmp_path: Any) -> None:
+    # One command searches several files (one command per turn): the query comes first,
+    # every file after it. Each file is searched and cached independently, and the result
+    # is a section per file.
+    (tmp_path / 'one.md').write_text('the crash cause lives here\n')
+    (tmp_path / 'two.md').write_text('another crash cause line\n')
+    calls: list[Any] = []
+
+    class Counting:
+        def __init__(self, system: Any, **kw: Any) -> None:
+            self.system = system
+            self.kw = kw
+            self.req: Any = None
+
+        async def run(self, req: Any) -> Any:
+            self.req = req
+            calls.append(self)
+            return f'SUMMARY {len(calls)}'
+
+    ctx = tools.ToolContext('review', workdir=str(tmp_path))
+    with patch.object(tools, 'get_mapper', new=lambda s, **kw: Counting(s, **kw)):
+        out = asyncio.run(tools.find_in_file(['crash cause', 'one.md', 'two.md'], ctx))
+    assert out.startswith('Relevant parts of one.md for: crash cause')
+    assert 'SUMMARY 1' in out
+    assert 'Relevant parts of two.md for: crash cause' in out
+    assert 'SUMMARY 2' in out
+    assert len(calls) == 2
+    # The per-(query, path) cache is shared: repeating the whole command or searching one
+    # of the files alone makes no new helper calls.
+    with patch.object(tools, 'get_mapper', new=lambda s, **kw: Counting(s, **kw)):
+        out2 = asyncio.run(tools.find_in_file(['crash cause', 'one.md', 'two.md'], ctx))
+        out3 = asyncio.run(tools.find_in_file(['crash cause', 'one.md'], ctx))
+    assert out2 == out
+    assert out3.startswith('Relevant parts of one.md for: crash cause')
+    assert len(calls) == 2
+    # A file that is missing is a per-file error line; the other files still return.
+    with patch.object(tools, 'get_mapper', new=lambda s, **kw: Counting(s, **kw)):
+        out4 = asyncio.run(tools.find_in_file(['crash cause', 'one.md', 'nope.md'], ctx))
+    assert 'Relevant parts of one.md for: crash cause' in out4
+    assert 'error: `nope.md` is not a file in the working tree.' in out4
+    # When EVERY file fails the result is a single joined error (an oversized query and
+    # path is refused before any read, so every section errors).
+    big = 'z' * tools.READ_INPUT_CHAR_LIMIT
+    out5 = asyncio.run(tools.find_in_file([big, 'one.md', 'two.md'], ctx))
+    assert out5.startswith('error:')
+    assert out5.count('too large for the input cap') == 2
+
+
+def test_find_in_file_unquoted_multi_word_query_single_file(tmp_path: Any) -> None:
+    # An unquoted multi-word query on ONE file: the second argument is not a file in the
+    # working tree, so the old parsing applies — everything before the last argument is
+    # the query, the last argument is the file.
+    (tmp_path / 'notes.md').write_text('the failure mode body\n')
+    calls: list[Any] = []
+
+    def make(system: Any, **kw: Any) -> Any:
+        m = _SummMapper(system, **kw)
+        calls.append(m)
+        return m
+    ctx = tools.ToolContext('review', workdir=str(tmp_path))
+    with patch.object(tools, 'get_mapper', new=make):
+        out = asyncio.run(tools.find_in_file(['failure', 'modes', 'notes.md'], ctx))
+    assert 'for: failure modes' in out
+    assert 'notes.md' in out
+    assert len(calls) == 1
+    # And the documented quoted form with two files takes the FIRST argument as the query.
+    (tmp_path / 'extra.md').write_text('more failure modes text\n')
+    with patch.object(tools, 'get_mapper', new=make):
+        out2 = asyncio.run(tools.find_in_file(
+            ['failure modes', 'notes.md', 'extra.md'], ctx))
+    assert 'Relevant parts of notes.md for: failure modes' in out2
+    assert 'Relevant parts of extra.md for: failure modes' in out2
 
 
 def test_summarize_rejects_escaping_and_non_file(tmp_path: Any) -> None:
@@ -4188,16 +4459,19 @@ def test_fork_write_scope_enforced(tmp_path: Any) -> None:
         tools.write_file_tool(['b.py', 'B = 2\n'], unscoped)).startswith('wrote')
 
 
-def test_fork_batch_requires_min_forks_and_is_fork_only(tmp_path: Any) -> None:
+def test_fork_batch_requires_min_forks_and_is_pure_fork_only(tmp_path: Any) -> None:
     ctx = _fork_parent_ctx(tmp_path)
     mapper = ScriptedMapper([
         _fork_batch(2),
-        _fork_batch(3) + '\n$ run pytest -q',
+        _fork_batch(3) + '\n$ list-tree',
+        '$ list-tree',
+        _fork_batch(3),
         DOC + '\n$ finished'])
-    state = {'launches': 0}
+    state: dict[str, Any] = {'launches': 0, 'launch_calls': []}
 
     async def fake_fork_tool(args: Any, tool_ctx: Any) -> Any:
         state['launches'] += 1
+        state['launch_calls'].append(len(mapper.calls))
         parsed = tools._fork_claims(args, tool_ctx)
         claims = parsed[0] if isinstance(parsed, tuple) else []
         return f'report for {sorted(claims)}', []
@@ -4211,13 +4485,21 @@ def test_fork_batch_requires_min_forks_and_is_fork_only(tmp_path: Any) -> None:
     assert f'fork needs at least {tools.MIN_FORKS} independent subtasks' in first
     assert 'do it yourself' in first
     assert 'report for' not in first
-    # Round two: three forks plus a run — the run is refused (a fork batch is fork-
-    # only) and the three forks launch.
+    # Round two: three forks plus a non-fork command — one command per response (a pure
+    # fork batch is the only multi-command turn), so the whole turn bounces: nothing
+    # runs and nothing launches.
     second = mapper.calls[2][-1]['content']
-    assert 'a fork batch contains only fork commands' in second
+    assert 'one command per response' in second
+    assert 'report for' not in second
+    # Round three: the non-fork command alone runs.
+    assert '[tool:list-tree]' in mapper.calls[3][-1]['content']
+    # Round four: the pure fork batch launches. Every launch comes from that round —
+    # none from the bounced mixed batch in round two.
+    fourth = mapper.calls[4][-1]['content']
     assert state['launches'] == 3
-    assert "report for ['a.py']" in second
-    assert '[tool:fork]' in second
+    assert state['launch_calls'] == [4, 4, 4]
+    assert "report for ['a.py']" in fourth
+    assert '[tool:fork]' in fourth
 
 
 def test_fork_batch_claim_conflicts_refuse_whole_batch(tmp_path: Any) -> None:

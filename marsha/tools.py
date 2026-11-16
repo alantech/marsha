@@ -1408,6 +1408,14 @@ def _resolve_in_workdir(workdir: str, requested: str) -> str | None:
     return candidate
 
 
+def _is_workdir_file(workdir: str, requested: str) -> bool:
+    # Whether `requested` names an existing file inside the working tree (the existence
+    # test find-in-file uses to tell a multi-file argument list from an unquoted
+    # multi-word query on one file).
+    resolved = _resolve_in_workdir(workdir, requested)
+    return resolved is not None and os.path.isfile(resolved)
+
+
 def _fd_target_path(fd: int) -> str | None:
     # The actual on-disk path of an open file, read AFTER the open (so a check-then-open
     # swap can no longer matter): /proc/self/fd on Linux, /dev/fd on macOS, the kernel
@@ -1851,41 +1859,29 @@ async def _summarize_source(text: str) -> str:
     return (await mapper.run(text)) or ''
 
 
-async def read_file_range(args: list[str], ctx: ToolContext | None = None) -> str:
-    """`read-file <path> <start>..<end>` — read exact numbered lines from the current working
-    tree, including new and untracked files. The inclusive range is 1-based and limited to
-    READ_FILE_MAX_LINES; use a narrower range when the result reports truncation."""
-    if len(args) != 2:
-        return ('error: read-file needs a path and line range, e.g. '
-                '$ read-file tests/test_example.py 220..410')
-    path = args[0].strip()
-    requested = args[1].strip()
-    line_range = _parse_line_range(requested)
-    if line_range is None:
-        return (f'error: invalid line range {requested!r} (expected start..end, '
-                '1-based and inclusive)')
-    start, end = line_range
-    if end - start + 1 > READ_FILE_MAX_LINES:
-        return (f'error: read-file range is larger than {READ_FILE_MAX_LINES} lines; '
-                'request a narrower range')
-    workdir = ctx.workdir if ctx is not None else None
-    if not workdir or not os.path.isdir(workdir):
-        return 'error: read-file has no working directory.'
+def _read_file_range_section(workdir: str, path: str, start: int, end: int,
+                             content_limit: int | None = None) -> str:
+    """One file's section of a read-file result: the `Contents of <path> (requested lines
+    s-e):` header plus its numbered lines, or the error message WITHOUT an `error:` prefix
+    when the file cannot be read at all. A range that runs past the end of the file reads
+    what exists; a range entirely past the end is an error. Each file is numbered from its
+    own line 1, so a multi-path result is a set of independent sections."""
     shown_path = path if len(path) <= 200 else path[:197] + '…[path truncated]'
     resolved = _resolve_in_workdir(workdir, path)
     if resolved is None:
-        return f'error: path `{shown_path}` escapes the working tree and is not allowed.'
+        return f'path `{shown_path}` escapes the working tree and is not allowed.'
     if not os.path.isfile(resolved):
-        return f'error: `{shown_path}` is not a file in the working tree.'
+        return f'`{shown_path}` is not a file in the working tree.'
     root = os.path.realpath(workdir)
     components = os.path.relpath(resolved, root).split(os.sep)
     if any((part.rstrip(' .') if os.name == 'nt' else part).casefold() == '.git'
            for part in components):
-        return f'error: read-file cannot read Git metadata: {shown_path}'
+        return f'read-file cannot read Git metadata: {shown_path}'
 
     header = f'Contents of {shown_path} (requested lines {start}-{end}):\n'
     truncation = '\n[range output truncated at the result limit; request a narrower range]'
-    content_limit = GIT_RESULT_CHAR_LIMIT - len(header) - len(truncation)
+    if content_limit is None:
+        content_limit = GIT_RESULT_CHAR_LIMIT - len(header) - len(truncation)
     lines: list[str] = []
     content_length = 0
     clipped = False
@@ -1911,14 +1907,61 @@ async def read_file_range(args: list[str], ctx: ToolContext | None = None) -> st
                 lines.append(rendered)
                 content_length += separator + len(rendered)
     except Exception as error:
-        return f'error: could not read {shown_path}: {error}'
+        return f'could not read {shown_path}: {error}'
     if not lines:
-        return (f'error: requested line {start} is past the end of {shown_path} '
+        return (f'requested line {start} is past the end of {shown_path} '
                 f'({line_count} lines)')
     body = '\n'.join(lines)
     if clipped:
         body += truncation
     return header + body
+
+
+async def read_file_range(args: list[str], ctx: ToolContext | None = None) -> str:
+    """`read-file <path> [path...] <start>..<end>` — read exact numbered lines from the
+    current working tree, including new and untracked files. The inclusive range is 1-based
+    and limited to READ_FILE_MAX_LINES; use a narrower range when the result reports
+    truncation. Several paths are read in one command (the one-command-per-turn protocol):
+    the range applies to every named file, and a file that cannot be read is reported in a
+    `[path]: ...` line while the other files still return."""
+    if len(args) < 2:
+        return ('error: read-file needs a path and line range, e.g. '
+                '$ read-file tests/test_example.py 220..410')
+    paths = [a.strip() for a in args[:-1]]
+    requested = args[-1].strip()
+    line_range = _parse_line_range(requested)
+    if line_range is None:
+        return (f'error: invalid line range {requested!r} (expected start..end, '
+                '1-based and inclusive)')
+    start, end = line_range
+    if end - start + 1 > READ_FILE_MAX_LINES:
+        return (f'error: read-file range is larger than {READ_FILE_MAX_LINES} lines; '
+                'request a narrower range')
+    workdir = ctx.workdir if ctx is not None else None
+    if not workdir or not os.path.isdir(workdir):
+        return 'error: read-file has no working directory.'
+    if len(paths) == 1:
+        section = _read_file_range_section(workdir, paths[0], start, end)
+        return (section if section.startswith('Contents of ')
+                else f'error: {section}')
+    # Several files share one result budget: each section gets the budget divided by the
+    # file count (minus room for its header and truncation note), so the whole result stays
+    # near GIT_RESULT_CHAR_LIMIT instead of growing with the file count.
+    count = len(paths)
+    per_file = max(1_000, (GIT_RESULT_CHAR_LIMIT - count * 256) // count)
+    sections: list[str] = []
+    errors: list[str] = []
+    for path in paths:
+        section = _read_file_range_section(workdir, path, start, end, per_file)
+        if section.startswith('Contents of '):
+            sections.append(section)
+        else:
+            shown = path if len(path) <= 200 else path[:197] + '…[path truncated]'
+            errors.append(f'[{shown}]: {section}')
+    if not sections:
+        return ('error: ' + '; '.join(
+            e[e.index(']: ') + 3:] for e in errors))
+    return '\n\n'.join(sections + errors)
 
 
 async def summarize(args: list[str], ctx: ToolContext | None = None) -> str:
@@ -2020,17 +2063,51 @@ async def summarize(args: list[str], ctx: ToolContext | None = None) -> str:
     return result
 
 
+def _find_in_file_targets(args: list[str], ctx: ToolContext | None
+                          ) -> tuple[str, list[str]]:
+    """Split find-in-file's arguments into (query, paths).
+
+    The documented form is a quoted query followed by one or more file paths — with one
+    command per turn, that is how one query covers several files. With at most two arguments
+    (or no working tree to test against) the LAST argument is the file and everything before
+    it is the query, so an unquoted multi-word query on a single file still works. With
+    several arguments the multi-file form applies only when the second argument is actually a
+    file in the working tree; otherwise the old single-file parsing applies and the
+    non-file arguments stay part of the query."""
+    if len(args) <= 2:
+        return ' '.join(args[:-1]).strip(), [args[-1].strip()]
+    workdir = ctx.workdir if ctx is not None else None
+    if workdir and os.path.isdir(workdir) \
+            and _is_workdir_file(workdir, args[1].strip()):
+        return args[0].strip(), [a.strip() for a in args[1:]]
+    return ' '.join(args[:-1]).strip(), [args[-1].strip()]
+
+
 async def find_in_file(args: list[str], ctx: ToolContext | None = None) -> str:
-    """`find-in-file "<what you need>" <file>` — use a helper model to pull the parts of a file
-    in the working tree that are relevant to a query, with their line ranges, instead of reading
-    the whole file. The file is sandboxed to the local working tree."""
+    """`find-in-file "<what you need>" <file> [file...]` — use a helper model to pull the parts
+    of one or more files in the working tree that are relevant to a query, with their line
+    ranges, instead of reading the whole files. Quote the query and list every file after it:
+    each file is searched (and cached) independently, and the result is a section per file."""
     if len(args) < 2:
         return ('error: find-in-file needs a query and a file path, e.g. '
                 '$ find-in-file "known failure modes" docs/NOTES.md')
-    path = args[-1].strip()
-    query = ' '.join(args[:-1]).strip()
+    query, paths = _find_in_file_targets(args, ctx)
     if not query:
         return 'error: find-in-file needs a non-empty query before the file path.'
+    if len(paths) == 1:
+        return await _find_in_file_one(query, paths[0], ctx)
+    parts: list[str] = []
+    for path in paths:
+        parts.append(await _find_in_file_one(query, path, ctx))
+    if all(part.startswith('error:') for part in parts):
+        return ('error: ' + '; '.join(
+            part[len('error:'):].strip() for part in parts))
+    return '\n\n'.join(parts)
+
+
+async def _find_in_file_one(query: str, path: str, ctx: ToolContext | None = None) -> str:
+    """Search ONE file: the full single-file find-in-file path (cache, read, numbered prompt,
+    helper model, result)."""
     # A repeated search within the run (same query and target, any reviewer) is served from the
     # shared cache instead of calling the helper model again.
     key = 'find-in-file\t' + query + '\t' + path
@@ -2686,46 +2763,81 @@ async def todo_tool(args: list[str], ctx: ToolContext | None = None) -> str:
         item = add_todo_item(ctx, text)
         return f'added todo {item.id}: {item.text}\n{format_todo_list(ctx)}'
     if operation in {'complete', 'done'}:
-        if len(args) != 2:
-            return 'error: todo complete needs exactly one task id.'
-        try:
-            item_id = int(args[1])
-        except ValueError:
-            return f'error: todo id must be an integer, got {args[1]!r}.'
+        if len(args) < 2:
+            return ('error: todo complete needs one or more task ids, e.g. '
+                    '$ todo complete 1 2')
+        item_ids: list[int] = []
+        for a in args[1:]:
+            try:
+                item_ids.append(int(a))
+            except ValueError:
+                return f'error: todo id must be an integer, got {a!r}.'
         if ctx.phase == 'fork':
             # A fork completes only the rows its parent assigned: its work is audited at
             # the join, and rows outside its assignment are a sibling's or the parent's.
             if not ctx.todo_assignments:
                 return ('error: this fork was not assigned any checklist rows; the parent '
                         'assigns rows with --todos <ids> in the fork command')
-            if item_id not in ctx.todo_assignments:
+            unassigned = [i for i in item_ids if i not in ctx.todo_assignments]
+            if unassigned:
                 assigned = ', '.join(str(rid) for rid in sorted(ctx.todo_assignments))
-                return (f'error: todo {item_id} is not assigned to this fork; your assigned '
-                        f'rows are: {assigned}')
-        matched = next((entry for entry in ctx.todo_items if entry.id == item_id), None)
-        if matched is None:
-            return f'error: no todo item has id {item_id}.'
-        matched.completed = True
-        return f'completed todo {matched.id}: {matched.text}\n{format_todo_list(ctx)}'
+                if len(unassigned) == 1:
+                    return (f'error: todo {unassigned[0]} is not assigned to this fork; '
+                            f'your assigned rows are: {assigned}')
+                return (f'error: todos {", ".join(str(i) for i in unassigned)} are not '
+                        f'assigned to this fork; your assigned rows are: {assigned}')
+        # All-or-nothing: every id must exist before any row changes.
+        missing = [i for i in item_ids
+                   if not any(entry.id == i for entry in ctx.todo_items)]
+        if missing:
+            if len(missing) == 1:
+                return f'error: no todo item has id {missing[0]}.'
+            return ('error: no todo item has ids '
+                    f'{", ".join(str(i) for i in missing)}.')
+        completed = [entry for entry in ctx.todo_items if entry.id in set(item_ids)]
+        for entry in completed:
+            entry.completed = True
+        lines = [f'completed todo {entry.id}: {entry.text}' for entry in completed]
+        return '\n'.join(lines) + '\n' + format_todo_list(ctx)
     if operation == 'reject':
         if ctx.phase == 'fork':
             return ('error: a fork cannot reject a review finding; if you believe the finding '
                     'is invalid, state your objection and its reasoning in your $ submit '
                     'report — the parent records the rejection after auditing your work')
-        if len(args) < 3:
+        # The leading integer arguments are task ids (one or more); everything after them
+        # is the reason, shared by the whole command.
+        reject_ids: list[int] = []
+        pos = 1
+        while pos < len(args):
+            try:
+                reject_ids.append(int(args[pos]))
+            except ValueError:
+                break
+            pos += 1
+        reason = ' '.join(args[pos:]).strip()
+        if not reject_ids:
             return ('error: todo reject needs a task id and a non-empty reason, e.g. '
                     '`$ todo reject 3 "the locked spec requires this behavior (spec §4)"`. '
                     'Only review and validation findings may be rejected, never your own tasks.')
-        try:
-            item_id = int(args[1])
-        except ValueError:
-            return f'error: todo id must be an integer, got {args[1]!r}.'
-        try:
-            item = reject_todo_item(ctx, item_id, ' '.join(args[2:]))
-        except ValueError as e:
-            return f'error: {e}'
-        return (f'rejected todo {item.id}: {item.text}\n'
-                f'{format_todo_list(ctx)}')
+        if not reason:
+            if len(reject_ids) == 1:
+                return ('error: todo reject needs a task id and a non-empty reason, e.g. '
+                        '`$ todo reject 3 "the locked spec requires this behavior (spec §4)"`. '
+                        'Only review and validation findings may be rejected, never your own '
+                        'tasks.')
+            return ('error: todo reject needs a non-empty reason after the task ids, e.g. '
+                    '`$ todo reject 1 2 "the locked spec requires this behavior"`.')
+        # All-or-nothing: every id must exist and be rejectable before any row changes.
+        for item_id in reject_ids:
+            existing = next((e for e in ctx.todo_items if e.id == item_id), None)
+            if existing is None:
+                return f'error: no todo item has id {item_id}.'
+            if existing.source == 'implementor':
+                return (f'error: todo {item_id} is your own task; complete it instead '
+                        'of rejecting it')
+        rejected = [reject_todo_item(ctx, item_id, reason) for item_id in reject_ids]
+        lines = [f'rejected todo {item.id}: {item.text}' for item in rejected]
+        return '\n'.join(lines) + '\n' + format_todo_list(ctx)
     return 'error: todo operation must be `add`, `complete`, or `reject`.'
 
 
@@ -3264,9 +3376,10 @@ def agnostic_tool_commands(ctx: ToolContext | None = None) -> dict[str, ToolComm
                              lambda args, _c=ctx: notes(args, _c)),
         'read-file': ToolCommand(
             'read-file', CATEGORY_READ,
-            '$ read-file <path> <start>..<end>',
+            '$ read-file <path> [path...] <start>..<end>',
             'read exact numbered lines from the current working tree, including new/untracked '
-            'files; ranges are 1-based and inclusive',
+            'files; pass several paths to read them all in one command (the range applies to '
+            'each file, numbered from its own line 1); ranges are 1-based and inclusive',
             lambda args, _c=ctx: read_file_range(args, _c)),
         'list-tree': ToolCommand('list-tree', CATEGORY_READ,
                                  '$ list-tree [path] [--ext md,txt]',
@@ -3281,10 +3394,12 @@ def agnostic_tool_commands(ctx: ToolContext | None = None) -> dict[str, ToolComm
                                  'reading it whole',
                                  lambda args, _c=ctx: summarize(args, _c)),
         'find-in-file': ToolCommand('find-in-file', CATEGORY_READ,
-                                    '$ find-in-file "<what you need>" <file>',
-                                    'use a helper model to pull the parts of a file in the working '
-                                    'tree relevant to a query, with their line ranges, instead of '
-                                    'reading the whole file',
+                                    '$ find-in-file "<what you need>" <file> [file...]',
+                                    'use a helper model to pull the parts of one or more files in '
+                                    'the working tree relevant to a query, with their line '
+                                    'ranges, instead of reading the whole files: quote the query, '
+                                    'then list every file after it (each is searched in one '
+                                    'command)',
                                     lambda args, _c=ctx: find_in_file(args, _c)),
         'write-file': ToolCommand('write-file', CATEGORY_WRITE,
                                   f'$ write-file <path> {LITERAL_BLOCK_OPEN}<content>{LITERAL_BLOCK_CLOSE}',
@@ -3323,7 +3438,8 @@ def agnostic_tool_commands(ctx: ToolContext | None = None) -> dict[str, ToolComm
                            lambda args, _c=ctx: run_tool(args, _c)),
         'todo': ToolCommand(
             'todo', CATEGORY_TODO,
-            '$ todo add "<task>" or $ todo complete <id> or $ todo reject <id> "<reason>"',
+            ('$ todo add "<task>" or $ todo complete <id> [id...] or '
+             '$ todo reject <id> [id...] "<reason>"'),
             'manage the persistent implementation checklist; review findings are added '
             'automatically; add/complete/reject returns the updated list; a completed list is '
             'archived after `$ finished`; review is blocked until every task is complete; a '
@@ -3347,15 +3463,15 @@ def agnostic_tool_commands(ctx: ToolContext | None = None) -> dict[str, ToolComm
             '$ fork <path> [path...] [--todos id,id...] "subtask"',
             'fork yourself to work one independent subtask on a disjoint file set in '
             'parallel: the fork starts from your complete transcript and is a copy of you; '
-            'batch 3-5 fork commands in one turn (at least 3 — one or two is doing it '
-            'yourself), their file sets must be disjoint and the batch must contain only '
-            'fork commands; optionally pin the checklist rows the fork should fix and mark '
-            'off with --todos (it may complete only those, and each row goes to at most one '
-            'fork per batch); each fork reads freely, writes only its claimed files, may '
-            'run validation (commands scoped to its own files run in parallel, broader '
-            'commands serialize on a shared lock), and its transcript is joined back into '
-            'this conversation in the order the forks were issued — then audit it and '
-            'validate the integrated tree',
+            'a pure fork batch — 3-5 fork commands in one turn and nothing else (at least '
+            '3: one or two is doing it yourself) — is the only multi-command turn allowed, '
+            'and the forks\' file sets must be disjoint; optionally pin the checklist rows '
+            'the fork should fix and mark off with --todos (it may complete only those, and '
+            'each row goes to at most one fork per batch); each fork reads freely, writes '
+            'only its claimed files, may run validation (commands scoped to its own files '
+            'run in parallel, broader commands serialize on a shared lock), and its '
+            'transcript is joined back into this conversation in the order the forks were '
+            'issued — then audit it and validate the integrated tree',
             lambda args, _c=ctx: fork_tool(args, _c)),
     }
     if review_submission_enabled(ctx):
@@ -3427,13 +3543,14 @@ def tool_instructions(ctx: ToolContext | None = None, *, interactive: bool = Fal
     submit_review = review_submission_enabled(ctx)
     if interactive:
         protocol = (
-            'PROTOCOL: You may end a response with one or more lines beginning with `$` '
-            '(up to 5 per turn) to run tools; all outputs are returned together in the '
-            'next message. A `$` anywhere earlier in your response is not a command and '
-            'will not run. When you want to speak to the user — ask questions, present '
-            'options, or signal lock/bail — do NOT include a `$` line; just write your '
-            'message. Issue commands only when you genuinely need information you do not '
-            'already have. Batch independent reads together to save turns.'
+            'PROTOCOL: You may end a response with one line beginning with `$` to run a '
+            'tool; its output is returned in the next message. A `$` anywhere earlier in '
+            'your response is not a command and will not run. When you want to speak to '
+            'the user — ask questions, present options, or signal lock/bail — do NOT '
+            'include a `$` line; just write your message. Issue a command only when you '
+            'genuinely need information you do not already have; to inspect several files '
+            'at once, pass all of their paths to a single read-file or find-in-file '
+            'command.'
         )
     else:
         if submit_review:
@@ -3455,13 +3572,15 @@ def tool_instructions(ctx: ToolContext | None = None, *, interactive: bool = Fal
                 'When all work and todos are complete, provide a short summary and end with exactly '
                 '`$ finished` alone.')
         protocol = (
-            'PROTOCOL: Every tool call is a line that begins with `$` (up to 5 per turn). The `$` '
-            'command lines must be the final lines of your response; any text after them rejects '
-            'the whole batch (none of those commands run). A line that does not begin with `$` is '
-            'prose and is never executed, even if it looks like a command (if you copy a command '
-            'from a tool result, keep its leading `$`). Give at most one short progress sentence '
-            'before the commands; do not add an ellipsis, period, or other trailing text. Never '
-            'batch a terminal command with a tool command. '
+            'PROTOCOL: A response carries exactly one tool command: a single line that begins '
+            'with `$`, as the final line of the response with nothing after it (any trailing '
+            'text rejects the turn and no command runs). The one exception is a pure fork '
+            'batch: 3-5 `$ fork` lines and nothing else — forks work in parallel. A line that '
+            'does not begin with `$` is prose and is never executed, even if it looks like a '
+            'command (if you copy a command from a tool result, keep its leading `$`). Give at '
+            'most one short progress sentence before the command; do not add an ellipsis, a '
+            'status glyph, a period, or any other trailing text. Never batch a terminal '
+            'command with a tool command. '
             + completion_protocol + '\n\n'
             'Valid:\n'
             'I fixed the argument parser and am rerunning its generated-project test.\n'
@@ -3673,17 +3792,19 @@ def _parse_command_line(line: str) -> PendingCommand | None:
     return PendingCommand(line=line, name=name, args=args)
 
 
-# Maximum commands the model may batch in a single turn. More than this is
-# almost certainly a protocol error (or a runaway) and would produce an
-# unmanageably large result block.
+# Maximum commands the extractor will collect from a single turn. The protocol allows one
+# command per response, except a pure fork batch (3-5 `$ fork` lines); more than this is
+# almost certainly a protocol error (or a runaway) and would produce an unmanageably large
+# result block.
 MAX_COMMANDS_PER_TURN = 5
 
 
 def extract_pending_commands(text: Any) -> list[PendingCommand]:
     """All trailing `$` commands encoded at the end of a response, in order.
-    The model may batch up to MAX_COMMANDS_PER_TURN commands per turn; each
-    is its own line beginning with `$`. A command may span multiple lines
-    when its argument uses a Unicode-delimited literal block. A single trailing `$ command` glued to the end of a
+    The protocol allows at most one command per response, except a pure fork
+    batch of up to MAX_COMMANDS_PER_TURN `$ fork` lines; each command is its
+    own line beginning with `$`. A command may span multiple lines when its
+    argument uses a Unicode-delimited literal block. A single trailing `$ command` glued to the end of a
     sentence is also recognized (backward compat). Returns an empty list
     when the response does not end with a command."""
     if not isinstance(text, str):
@@ -3729,18 +3850,30 @@ def extract_pending_commands(text: Any) -> list[PendingCommand]:
     return [cmd] if cmd is not None else []
 
 
-def _strip_review_trailing_ellipsis(text: str) -> str:
-    """Drop a standalone trailing ellipsis when it follows a complete review tool batch.
+def _strip_trailing_garbage(text: str) -> str:
+    """Drop standalone trailing garbage lines when they follow a complete command.
 
-    Reviewers sometimes append `...` after a full batch of read-only commands. It is not a tool
-    command or part of an argument, so salvage the complete batch instead of bouncing the same
-    reads until the reviewer is failed. Other trailing prose remains a protocol violation.
+    A model sometimes ends a turn with a stray non-prose line after its command — an
+    ellipsis (`...` / `…`), a status glyph (`⏳`, `⏎`), an asterisk or pipe divider —
+    that is not a tool command and carries no content. Salvage the command instead of
+    bouncing the same turn until the session is failed. A line with any letter or digit
+    (ASCII or Unicode) is prose or a hallucinated word and is kept: the turn bounces
+    and the model is told to remove the text after its command. Only salvages when the
+    stripped text still ends with a command; otherwise the text is returned unchanged.
     """
     lines = text.rstrip().splitlines()
     removed = False
-    while lines and lines[-1].strip() in {'...', '…'}:
-        lines.pop()
-        removed = True
+    while lines:
+        tail = lines[-1].strip()
+        # A line carrying a literal-block delimiter is protocol content (a command's
+        # closing marker sits on its own line), never garbage: stop at the first one.
+        if (tail and len(tail) <= 16 and not re.search(r'\w', tail)
+                and LITERAL_BLOCK_OPEN not in tail
+                and LITERAL_BLOCK_CLOSE not in tail):
+            lines.pop()
+            removed = True
+        else:
+            break
     if not removed:
         return text
     candidate = '\n'.join(lines).rstrip()
@@ -4007,14 +4140,14 @@ def _git_object_path(arg: str) -> str:
     return arg.split(':', 1)[1] if (':' in arg and '://' not in arg) else arg
 
 
-def _command_target(cmd: str) -> str | None:
-    # The path or URL a content-READ command targets, else None. Reads are git show, git
-    # cat-file (not -s/-t, which report size/type), read-file, summarize, find-in-file, and
-    # view-web-page.
+def _command_targets(cmd: str) -> list[str]:
+    # The paths or URLs a content-READ command targets (a multi-file read names every
+    # path it opened), else []. Reads are git show, git cat-file (not -s/-t, which
+    # report size/type), read-file, summarize, find-in-file, and view-web-page.
     # Listing/search commands (git grep, git ls-files, list-tree, web-search) read no content.
     toks = _command_tokens(cmd)
     if not toks:
-        return None
+        return []
     tool, args = toks[0], toks[1:]
     if tool == 'git':
         if len(args) >= 2 and args[0] == 'show':
@@ -4023,21 +4156,31 @@ def _command_target(cmd: str) -> str | None:
             # (`git show <commit>`, `git show --stat`, `git show <commit> -- <path>`)
             # report commit info or a diff, not the file a citation names.
             if ':' not in a or '://' in a:
-                return None
-            return _git_object_path(a)
+                return []
+            return [_git_object_path(a)]
         if len(args) >= 2 and args[0] == 'cat-file':
             # Only -p prints a blob's content. -e/-s/-t and their long forms
             # (--exists/--size/--type) report metadata, and the --batch modes
             # read from stdin, so none of them reads the file a citation names.
             if '-p' not in args:
-                return None
-            return _git_object_path(args[-1])
-        return None
-    if tool in ('read-file', 'summarize', 'view-web-page'):
-        return args[0] if args else None
+                return []
+            return [_git_object_path(args[-1])]
+        return []
+    if tool == 'read-file':
+        # One or more paths, then the line range: every named file was opened.
+        return args[:-1] if len(args) >= 2 else []
+    if tool in ('summarize', 'view-web-page'):
+        return [args[0]] if args else []
     if tool == 'find-in-file':
-        return args[-1] if args else None
-    return None
+        # The query comes first, then one or more files: the file arguments are the
+        # path-like tokens (a file argument here never contains raw whitespace, while a
+        # quoted multi-word query does). The last token alone is the file in the
+        # single-file form.
+        if not args:
+            return []
+        return ([t for t in args[1:] if ' ' not in t and ('/' in t or '.' in t)]
+                or [args[-1]])
+    return []
 
 
 def _path_matches(cited: str, retrieved: str) -> bool:
@@ -4067,13 +4210,13 @@ def retrieved_paths_and_urls(
     paths: set[str] = set()
     urls: set[str] = set()
     for cmd, _out in evidence:
-        t = _command_target(cmd)
-        if t and not t.startswith('http'):
-            paths.add(t)
+        for t in _command_targets(cmd):
+            if t and not t.startswith('http'):
+                paths.add(t)
     for cmd, out in sources:
-        t = _command_target(cmd)
-        if t:
-            (urls if t.startswith('http') else paths).add(_cited_url(t))
+        for t in _command_targets(cmd):
+            if t:
+                (urls if t.startswith('http') else paths).add(_cited_url(t))
         if _command_tool(cmd) == 'web-search':
             body = '\n'.join((out or '').splitlines()[1:])
             for u in _CITE_URL_RE.findall(body):
@@ -4166,7 +4309,7 @@ def _terminal_direction(ctx: ToolContext) -> str:
         return ('When the result is ready, end with `$ submit` and the literal-block markers '
                 'containing the complete result.')
     return ('When you are done, end with exactly `$ finished` alone; until then, end with '
-            'your next command(s).')
+            'your next single command.')
 
 
 def _fork_join_direction() -> str:
@@ -4186,10 +4329,10 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                          max_consecutive_failures: int | None = None,
                          history: list[dict[str, str]] | None = None) -> Any:
     """Drive one LLM exchange with the fake terminal: call the mapper, and if
-    the response's final line(s) are `$` command(s), execute them and feed the
-    untrusted-wrapped outputs back in a follow-up call, repeating until the
-    response ends with the context's terminal command. The mapper must be
-    single-result (n_results=1).
+    the response ends with a `$` command (one per response, except a pure
+    fork batch), execute it and feed the untrusted-wrapped output back in a
+    follow-up call, repeating until the response ends with the context's
+    terminal command. The mapper must be single-result (n_results=1).
 
     Every stage ALWAYS ends with a terminal command — a commandless final
     response is never a completed result:
@@ -4297,12 +4440,15 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             continue
         if ctx.phase == 'review':
             transient_review_retries = 0
-        if review_submission_enabled(ctx) and isinstance(text, str):
-            normalized = _strip_review_trailing_ellipsis(text)
+        # A stray non-prose line after a complete command (an ellipsis, a status glyph) is
+        # garbage, not prose: salvage the command in every phase instead of bouncing the
+        # turn until the session is failed.
+        if isinstance(text, str):
+            normalized = _strip_trailing_garbage(text)
             if normalized != text:
                 if debug:
-                    debug_print('[tools] ignored a standalone trailing ellipsis after reviewer tools')
-                log('tools: ignored a standalone trailing ellipsis after reviewer tools')
+                    debug_print('[tools] ignored trailing garbage line(s) after the command')
+                log('tools: ignored trailing garbage line(s) after the command')
                 text = normalized
         pending_cmds = extract_pending_commands(text)
         if not pending_cmds:
@@ -4328,11 +4474,12 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                      'impossible', 'not able', 'not possible')))
                 if has_command_line:
                     block = (
-                        'PROTOCOL REJECTION: None of the commands in your response were run. '
-                        'Every command line must begin with `$`, and all command lines must be '
-                        'the final lines of the response; remove the text that follows your '
-                        'last command line (prose, an ellipsis, a closing quote) and re-issue '
-                        'the batch.')
+                        'PROTOCOL REJECTION: The command in your response was not run. A '
+                        'response carries exactly one tool command — a single `$` line, as the '
+                        'final line of the response with nothing after it (the one exception: '
+                        'a pure fork batch, 3-5 `$ fork` lines and nothing else). Remove the '
+                        'trailing text (prose, an ellipsis, a status glyph, a closing quote) '
+                        'and re-issue the command.')
                 elif refusal:
                     block = (
                         'That is not acceptable. You are required to implement the '
@@ -4343,13 +4490,14 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                 else:
                     block = (
                         'PROTOCOL VIOLATION: Your response did not end with a valid `$` command, '
-                        'so nothing was executed. Every command in this environment is a line '
-                        'that begins with `$` (for example `$ git show HEAD:src/main.py` or '
-                        '`$ PAGE=2 git diff <base> -- <path>`); a line that does not begin with '
-                        '`$` is prose, even if it looks like a command, and is never executed — '
-                        'if you copied a command from a tool result, keep its leading `$`. '
-                        'Command lines must be the final lines of your response; any text after '
-                        'them rejects the whole batch. '
+                        'so nothing was executed. A response carries exactly one tool command: '
+                        'a single line that begins with `$` (for example `$ git show '
+                        'HEAD:src/main.py` or `$ PAGE=2 git diff <base> -- <path>`), as the '
+                        'final line of the response with nothing after it (the one exception: '
+                        'a pure fork batch, 3-5 `$ fork` lines and nothing else). A line that '
+                        'does not begin with `$` is prose, even if it looks like a command, and '
+                        'is never executed — if you copied a command from a tool result, keep '
+                        'its leading `$`. '
                         + _terminal_direction(ctx))
                 messages.extend([
                     {'role': 'assistant', 'content': text},
@@ -4537,12 +4685,45 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             if ctx.phase.startswith('implement'):
                 clear_completed_todo_checkpoint(ctx)
             return completion
+        # One command per response: the only multi-command turn is a pure fork batch (3-5
+        # `$ fork` lines and nothing else). A terminal command in the batch was already
+        # bounced or completed above, so what reaches here is tool commands only.
+        pure_fork_batch = ('fork' in commands
+                           and all(pc.name == 'fork' for pc in pending_cmds))
+        if len(pending_cmds) > 1 and not pure_fork_batch:
+            if protocol_bounces < MAX_PROTOCOL_BOUNCES:
+                protocol_bounces += 1
+                if debug:
+                    debug_print(f'[tools] one command per response (bounce '
+                                f'{protocol_bounces}/{MAX_PROTOCOL_BOUNCES})')
+                log(f'tools: one command per response (bounce {protocol_bounces}/'
+                    f'{MAX_PROTOCOL_BOUNCES})')
+                last_protocol_issue = (
+                    'response held more than one command (one command per response, '
+                    'except a pure fork batch)')
+                feedback = (
+                    f'PROTOCOL VIOLATION: one command per response. Your response ended '
+                    f'with {len(pending_cmds)} command lines, and none of them ran. The '
+                    'only multi-command turn is a pure fork batch (3-5 `$ fork` lines and '
+                    'nothing else). Issue the commands one at a time: send one now, wait '
+                    'for its result, then send the next. To read several files at once, '
+                    'pass every path to a single read-file or find-in-file command; to '
+                    'complete or reject several checklist rows at once, pass every id to '
+                    'one todo command.')
+                messages.extend([
+                    {'role': 'assistant', 'content': text},
+                    {'role': 'user', 'content': feedback},
+                ])
+                continue
+            raise ToolFailureLimitExceeded(
+                f'{MAX_PROTOCOL_BOUNCES} consecutive invalid tool-protocol responses '
+                f'({last_protocol_issue})')
         finished_batch_bounces = 0
         empty_finish_bounces = 0
-        # Execute all batched commands and collect their results. `fork` commands run
-        # concurrently (their forks work disjoint file sets, verified below) and their
-        # transcripts are joined back into this history in issue order; every other command
-        # in the batch runs serially in batch order.
+        # Execute the command (or the pure fork batch) and collect its result. `fork`
+        # commands run concurrently (their forks work disjoint file sets, verified
+        # below) and their transcripts are joined back into this history in issue
+        # order; a single ordinary command runs by itself.
         protocol_bounces = 0
         names = ', '.join(c.name for c in pending_cmds)
         if debug:
@@ -4554,10 +4735,12 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                     if pc.name == 'fork' and pc.name in commands]
         launch_idx: list[int] = []
         if fork_idx:
-            # A fork batch is forks only, and it holds at least MIN_FORKS forks: one or two
-            # "forks" is delegation with extra steps (the work does not actually parallelize),
-            # and mixing other commands into the batch would blur the fork point the
-            # transcripts join at. A refused command gets an error result and does not execute.
+            # A fork batch holds at least MIN_FORKS forks: one or two "forks" is delegation
+            # with extra steps (the work does not actually parallelize). Mixing other
+            # commands into a fork batch is refused upstream by the one-command-per-response
+            # check — a pure fork batch is the only multi-command turn — so every pending
+            # command that reaches the dispatch is a fork. A refused command gets an error
+            # result and does not execute.
             if len(fork_idx) < MIN_FORKS:
                 for i in fork_idx:
                     preflight_errors[i] = (
@@ -4565,11 +4748,6 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                         f'batch (you issued {len(fork_idx)}); if the work does not split into '
                         f'{MIN_FORKS} or more disjoint subtasks, do it yourself')
             else:
-                for i, pc in enumerate(pending_cmds):
-                    if i not in fork_idx:
-                        preflight_errors[i] = (
-                            'error: a fork batch contains only fork commands; issue this '
-                            'command before or after the fork batch')
                 # Dispatch invariants, checked before any fork launches: claims within the
                 # batch must be disjoint (no two forks edit the same file), and assigned todo
                 # rows must be disjoint too (no two forks work the same checklist row — the
@@ -4701,8 +4879,9 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             messages.append({'role': 'user', 'content': block})
         else:
             block = ('\n\n'.join(results)
-                     + '\n\nIf you need more information, end your next response with one or '
-                       'more `$` command lines (up to 5 per turn). ' + _terminal_direction(ctx))
+                     + '\n\nIf you need more information, end your next response with exactly '
+                       'one `$` command line (the only exception: a pure fork batch of 3-5 '
+                       '`$ fork` lines). ' + _terminal_direction(ctx))
             messages.extend([
                 {'role': 'assistant', 'content': text},
                 {'role': 'user', 'content': block},

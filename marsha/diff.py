@@ -1062,7 +1062,7 @@ Before `$ finished`, compare each specification requirement and changed path aga
 When the remaining work decomposes into 3-5 independent subtasks on disjoint file sets (separate modules with their own tests, or review repairs whose fixes touch disjoint paths), fork yourself instead of doing it yourself, one command per subtask:
 $ fork <path> [path...] [--todos id,id...] "subtask"
 - Fork only when the work genuinely splits 3 or more ways; the harness refuses a batch with fewer than 3 forks, and one or two "forks" is just doing it yourself with extra steps. Never fork a small last step you could finish this turn.
-- A fork is a copy of you: it starts from your complete transcript and works its subtask in parallel, reading freely but modifying only its claimed files. Batched forks run concurrently; their file sets MUST be disjoint (overlapping claims are refused) and the batch must contain only fork commands.
+- A fork is a copy of you: it starts from your complete transcript and works its subtask in parallel, reading freely but modifying only its claimed files. Batched forks run concurrently; their file sets MUST be disjoint (overlapping claims are refused) and the batch must contain only fork commands — a pure fork batch is the only multi-command turn; every other response carries exactly one command.
 - Each fork may run validation: a command scoped to its own files runs in parallel with the sibling forks, broader commands (full suite, typecheck, a build) serialize on a shared lock. Tell each fork in its subtask to run a scoped check and, once, the full validation.
 - When the forks finish, their transcripts are joined back into this conversation in the order you issued them — one continuous history again. You own the join: audit each fork's changes against its subtask, re-read anything the truncated results leave unclear, run the project validation on the integrated tree, and do yourself any subtask a fork failed or only partially finished.
 - Fork only truly independent subtasks — no shared types, ordering, or call contracts between the sets. Coupled changes stay in your own hands.
@@ -1070,13 +1070,13 @@ $ fork <path> [path...] [--todos id,id...] "subtask"
 - A fork cannot reject a finding. Tell the fork to state any "this finding is invalid" objection, with its reasoning, in its $ submit report, and record the rejection yourself with `todo reject` after you audit the fork's work.
 
 ## Turn protocol
-You may give one short progress sentence before issuing tools; do not send a plan-only turn. Tool commands must occupy the final lines of your response, with nothing after them. If finished, wait for all tool results, provide a short summary, then send `$ finished` alone.
+You may give one short progress sentence before issuing a tool; do not send a plan-only turn. Your response carries exactly one tool command — a single `$` line as the final line of your response, with nothing after it (the only exception: a pure fork batch of 3-5 `$ fork` lines). If finished, wait for all tool results, provide a short summary, then send `$ finished` alone.
 
 Valid:
 I fixed the argument parser and am rerunning its generated-project test.
 $ run python -m pytest tests/test_non_python_backends.py::test_generated_rust_project_cli_and_http -q
 
-Never add prose or ellipses after a tool command. If more work is needed, wait for the tool results and then issue another command batch.
+Never add prose, an ellipsis, or a status glyph after a tool command. To read several files at once, pass all of their paths to one read-file or find-in-file command. If more work is needed, wait for the tool results and then issue the next single command.
 
 An incomplete `$ finished` is rejected with the pending checklist. Continue from that returned list. Two incomplete finish attempts are bounced; a third incomplete attempt stops with an explicit failure. Complete the entire todo list before trying again. After a successful checkpoint, continue in the same conversation if review feedback arrives.'''
 
