@@ -994,7 +994,7 @@ def test_tool_instructions_lists_phase_tools() -> None:
     assert 'Review requests are blocked' in implement
     assert 'short progress sentence' in implement
     assert 'carries exactly one tool command' in implement
-    assert 'pure fork batch' in implement
+    assert 'JSON array of fork definitions' in implement
     assert 'A line that does not begin with `$` is prose and is never executed' in implement
     submit = tools.tool_instructions(
         tools.ToolContext('review', completion_mode='submit'))
@@ -1713,7 +1713,7 @@ def test_run_with_tools_single_call_without_commands() -> None:
 def test_two_plain_commands_bounce_and_model_recovers() -> None:
     # One command per response: a response holding TWO plain commands is a protocol
     # violation — NEITHER runs — and the model is told the rule and the multi-file /
-    # multi-id mitigations; it then recovers by issuing one command at a time.
+    # multi-id / fork-batch mitigations; it then recovers by issuing one command at a time.
     mapper = ScriptedMapper([
         '$ list-tree\n$ run pytest -q',
         '$ list-tree',
@@ -1732,7 +1732,7 @@ def test_two_plain_commands_bounce_and_model_recovers() -> None:
     assert 'PROTOCOL VIOLATION' in feedback
     assert 'one command per response' in feedback
     assert 'none of them ran' in feedback
-    assert 'pure fork batch' in feedback
+    assert 'JSON array of fork definitions' in feedback
     assert 'read-file or find-in-file' in feedback
     assert 'one todo command' in feedback
     assert '[tool:list-tree]' not in feedback
@@ -4190,10 +4190,12 @@ def _fork_parent_ctx(tmp_path: Any) -> Any:
 
 
 def _fork_batch(n: int = 3) -> str:
-    # The n-fork batch the parent issues (disjoint claims on a.py / b.py / c.py).
+    # The n-fork batch the parent issues as ONE command: a JSON array of fork
+    # definitions in the literal block (disjoint claims on a.py / b.py / c.py).
     tasks = {'a.py': 'task one', 'b.py': 'task two', 'c.py': 'task three'}
     files = list(tasks)[:n]
-    return '\n'.join(f'$ fork {f} "{tasks[f]}"' for f in files)
+    payload = json.dumps([{'paths': [f], 'subtask': tasks[f]} for f in files])
+    return f'$ fork {tools.LITERAL_BLOCK_OPEN}{payload}{tools.LITERAL_BLOCK_CLOSE}'
 
 
 def _assert_strict_alternation(messages: list[dict[str, str]]) -> None:
@@ -4257,6 +4259,111 @@ def test_fork_todos_parsing(tmp_path: Any) -> None:
     # A dangling flag (no id list before the subtask) is a parse error.
     out = tools._fork_claims(['a.py', '--todos', 'task text'], ctx)
     assert isinstance(out, str) and '--todos needs a comma-separated list' in out
+
+
+def test_fork_batch_specs_valid_payload(tmp_path: Any) -> None:
+    # A well-formed JSON array becomes one line-form spec per definition, in order;
+    # the optional todos field reuses the --todos validation against the live list.
+    ctx = _fork_parent_ctx(tmp_path)
+    row = tools.add_todo_item(
+        ctx, '[Sage-A1] MAJOR a.py:1: fix the retry install',
+        source='review', key='Sage-A1')
+    payload = json.dumps([
+        {'paths': ['a.py'], 'subtask': 'task one'},
+        {'paths': ['b.py'], 'subtask': 'task two', 'todos': [row.id]},
+        {'paths': ['c.py'], 'subtask': 'task three'},
+    ])
+    out = tools._fork_batch_specs(payload, ctx)
+    assert isinstance(out, tuple)
+    specs, notes = out
+    assert notes == []
+    assert [args for args, _c, _t in specs] == [
+        ['a.py', 'task one'],
+        ['b.py', '--todos', str(row.id), 'task two'],
+        ['c.py', 'task three'],
+    ]
+    assert [claims for _a, claims, _t in specs] == [['a.py'], ['b.py'], ['c.py']]
+    assert [todos for _a, _c, todos in specs] == [None, frozenset({row.id}), None]
+
+
+def test_fork_batch_specs_json_errors(tmp_path: Any) -> None:
+    # The payload is strict JSON: malformed text, a non-list, and a size outside
+    # MIN_FORKS..MAX_FORKS all refuse the whole batch before any fork is validated.
+    ctx = _fork_parent_ctx(tmp_path)
+    out = tools._fork_batch_specs('not json', ctx)
+    assert isinstance(out, str) and 'not valid JSON' in out
+    out = tools._fork_batch_specs(json.dumps({'paths': ['a.py']}), ctx)
+    assert isinstance(out, str) and 'must be a JSON array' in out
+    two = json.dumps([
+        {'paths': ['a.py'], 'subtask': 'one'},
+        {'paths': ['b.py'], 'subtask': 'two'},
+    ])
+    out = tools._fork_batch_specs(two, ctx)
+    assert isinstance(out, str)
+    assert f'at least {tools.MIN_FORKS} independent subtasks' in out
+    six = json.dumps(
+        [{'paths': [f'{c}.py'], 'subtask': f'task {i}'} for i, c in enumerate('abcdef')])
+    out = tools._fork_batch_specs(six, ctx)
+    assert isinstance(out, str)
+    assert f'at most {tools.MAX_FORKS} fork definitions' in out
+
+
+def test_fork_batch_specs_field_errors_name_the_fork(tmp_path: Any) -> None:
+    # A malformed definition refuses the whole batch and names the fork index; the
+    # path and --todos validation is the per-fork one, reused, not re-implemented.
+    ctx = _fork_parent_ctx(tmp_path)
+    good = [
+        {'paths': ['b.py'], 'subtask': 'task two'},
+        {'paths': ['c.py'], 'subtask': 'task three'},
+    ]
+    cases = [
+        (None, 'must be a JSON object'),
+        ({'subtask': 'no paths'}, '"paths" must be a non-empty list of file paths'),
+        ({'paths': [], 'subtask': 'empty paths'},
+         '"paths" must be a non-empty list of file paths'),
+        ({'paths': 'a.py', 'subtask': 'string paths'},
+         '"paths" must be a non-empty list of file paths'),
+        ({'paths': ['a.py']}, '"subtask" must be a non-empty string'),
+        ({'paths': ['a.py'], 'subtask': '   '}, '"subtask" must be a non-empty string'),
+        ({'paths': ['a.py'], 'subtask': 'string todos', 'todos': '4'},
+         '"todos" must be a list of todo ids'),
+        ({'paths': ['a.py'], 'subtask': 'float todos', 'todos': [4.0]},
+         '"todos" must be a list of todo ids'),
+        ({'paths': ['a.py'], 'subtask': 'missing row', 'todos': [99]},
+         'no todo item has id 99'),
+        ({'paths': ['../outside.py'], 'subtask': 'escaping'},
+         'outside the working tree'),
+    ]
+    for bad, expected in cases:
+        payload = json.dumps([bad] + good)
+        out = tools._fork_batch_specs(payload, ctx)
+        assert isinstance(out, str), expected
+        assert 'fork 0:' in out, out
+        assert expected in out, out
+        assert 'was not launched' in out
+
+
+def test_fork_batch_specs_partial_conflict_keeps_valid_forks(tmp_path: Any) -> None:
+    # Four definitions with one claim conflict: the conflicting fork becomes a note
+    # and the other three (at least MIN_FORKS) still launch.
+    ctx = _fork_parent_ctx(tmp_path)
+    with open(os.path.join(ctx.workdir, 'd.py'), 'w') as f:
+        f.write('D = 4\n')
+    subprocess.run(['git', 'add', 'd.py'], cwd=ctx.workdir, check=True)
+    subprocess.run(['git', 'commit', '-qm', 'd'], cwd=ctx.workdir, check=True)
+    payload = json.dumps([
+        {'paths': ['a.py'], 'subtask': 'task one'},
+        {'paths': ['a.py', 'b.py'], 'subtask': 'task two'},
+        {'paths': ['c.py'], 'subtask': 'task three'},
+        {'paths': ['d.py'], 'subtask': 'task four'},
+    ])
+    out = tools._fork_batch_specs(payload, ctx)
+    assert isinstance(out, tuple)
+    specs, notes = out
+    assert [args[0] for args, _c, _t in specs] == ['a.py', 'c.py', 'd.py']
+    assert len(notes) == 1
+    assert 'fork 1:' in notes[0]
+    assert 'a.py is already claimed by another fork' in notes[0]
 
 
 def test_todo_tool_fork_scope(tmp_path: Any) -> None:
@@ -4343,9 +4450,11 @@ def test_fork_batch_todo_conflicts_refuse_fork(tmp_path: Any) -> None:
         source='review', key='Sage-A1')
     row.completed = True  # it only needs to exist for the assignment; the run ends clean
     mapper = ScriptedMapper([
-        f'$ fork a.py --todos {row.id} "task one"\n'
-        f'$ fork b.py --todos {row.id} "task two"\n'
-        '$ fork c.py "task three"',
+        '$ fork ' + tools.LITERAL_BLOCK_OPEN + json.dumps([
+            {'paths': ['a.py'], 'subtask': 'task one', 'todos': [row.id]},
+            {'paths': ['b.py'], 'subtask': 'task two', 'todos': [row.id]},
+            {'paths': ['c.py'], 'subtask': 'task three'},
+        ]) + tools.LITERAL_BLOCK_CLOSE,
         DOC + '\n$ finished'])
     state = {'launches': 0}
 
@@ -4459,7 +4568,10 @@ def test_fork_write_scope_enforced(tmp_path: Any) -> None:
         tools.write_file_tool(['b.py', 'B = 2\n'], unscoped)).startswith('wrote')
 
 
-def test_fork_batch_requires_min_forks_and_is_pure_fork_only(tmp_path: Any) -> None:
+def test_fork_batch_requires_min_forks_and_is_one_command(tmp_path: Any) -> None:
+    # A fork batch is ONE command whose JSON payload holds the definitions: below
+    # MIN_FORKS definitions the whole batch is refused, and mixing any other command
+    # into the turn is a one-command-per-response violation.
     ctx = _fork_parent_ctx(tmp_path)
     mapper = ScriptedMapper([
         _fork_batch(2),
@@ -4479,22 +4591,22 @@ def test_fork_batch_requires_min_forks_and_is_pure_fork_only(tmp_path: Any) -> N
     with patch.object(tools, 'fork_tool', new=fake_fork_tool):
         out = asyncio.run(tools.run_with_tools(mapper, 'REQ', ctx))
     assert out == DOC
-    # Round one: two forks is below MIN_FORKS — both refused, nothing launches
-    # (their results carry the refusal, not a fork report).
+    # Round one: two definitions is below MIN_FORKS — the whole batch is refused
+    # and nothing launches (the result carries the refusal, not a fork report).
     first = mapper.calls[1][-1]['content']
     assert f'fork needs at least {tools.MIN_FORKS} independent subtasks' in first
     assert 'do it yourself' in first
     assert 'report for' not in first
-    # Round two: three forks plus a non-fork command — one command per response (a pure
-    # fork batch is the only multi-command turn), so the whole turn bounces: nothing
-    # runs and nothing launches.
+    # Round two: the fork command plus a non-fork command — one command per
+    # response, so the whole turn bounces: nothing runs and nothing launches.
     second = mapper.calls[2][-1]['content']
     assert 'one command per response' in second
+    assert 'JSON array of fork definitions' in second
     assert 'report for' not in second
     # Round three: the non-fork command alone runs.
     assert '[tool:list-tree]' in mapper.calls[3][-1]['content']
-    # Round four: the pure fork batch launches. Every launch comes from that round —
-    # none from the bounced mixed batch in round two.
+    # Round four: the single fork command launches its whole batch. Every launch
+    # comes from that round — none from the bounced mixed turn in round two.
     fourth = mapper.calls[4][-1]['content']
     assert state['launches'] == 3
     assert state['launch_calls'] == [4, 4, 4]
@@ -4507,9 +4619,11 @@ def test_fork_batch_claim_conflicts_refuse_whole_batch(tmp_path: Any) -> None:
     # batch is refused: a partial fork batch is not a fork batch.
     ctx = _fork_parent_ctx(tmp_path)
     mapper = ScriptedMapper([
-        '$ fork a.py "task one"\n'
-        '$ fork a.py c.py "task two"\n'
-        '$ fork c.py "task three"',
+        '$ fork ' + tools.LITERAL_BLOCK_OPEN + json.dumps([
+            {'paths': ['a.py'], 'subtask': 'task one'},
+            {'paths': ['a.py', 'c.py'], 'subtask': 'task two'},
+            {'paths': ['c.py'], 'subtask': 'task three'},
+        ]) + tools.LITERAL_BLOCK_CLOSE,
         DOC + '\n$ finished'])
     state = {'launches': 0}
 
@@ -4712,7 +4826,7 @@ def test_fork_seeds_from_parent_transcript(tmp_path: Any) -> None:
         _assert_strict_alternation(seeded)
         assert seeded[0] == {'role': 'user', 'content': 'REQ'}
         assert seeded[1]['role'] == 'assistant'
-        assert '$ fork a.py "task one"' in seeded[1]['content']
+        assert '"task one"' in seeded[1]['content']
         instruction = seeded[2]
         assert instruction['role'] == 'user'
         assert 'You are a fork of the implementor' in instruction['content']

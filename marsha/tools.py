@@ -2975,6 +2975,9 @@ MAX_FORK_CONSECUTIVE_FAILURES = 5
 # A fork batch must hold at least this many forks: one or two "forks" is delegation with extra
 # steps — the work does not actually parallelize, and the join is pure overhead.
 MIN_FORKS = 3
+# ... and at most this many: the batch shares one working tree, one checklist, and one
+# divvied round budget, and five joined transcripts are the most a parent can audit at once.
+MAX_FORKS = 5
 # In the transcript joined back into the parent's history, non-write tool results are cut to
 # this many characters; the fork's own messages and its write results stay verbatim. The parent
 # can always re-read anything in full — the shared read cache makes that cheap.
@@ -3046,6 +3049,119 @@ def _fork_claims(args: list[str], ctx: ToolContext) -> (
     return claims, assigned
 
 
+def _fork_batch_specs(payload: str, ctx: ToolContext) -> (
+        tuple[list[tuple[list[str], list[str], frozenset[int] | None]], list[str]]
+        | str):
+    # The fork batch payload: the single argument of the one `$ fork` command a batch turn
+    # issues — a JSON array of fork definitions, one per subtask, each
+    # {"paths": [file...], "subtask": "the work", "todos": [row id, ...]}. It is decoded
+    # strictly (no repair pass): a malformed payload costs one retry round and the error
+    # carries the decoder's position. Definitions are validated here (naming the fork
+    # index) and through the per-fork _fork_claims on the rebuilt line-form arguments
+    # (paths, an optional --todos id list, and the subtask). A malformed definition refuses
+    # the whole batch; cross-fork conflicts (overlapping claims or rows) become notes and
+    # the valid forks still launch, unless the conflicts shrink the batch below MIN_FORKS,
+    # which refuses it too. Returns (specs, notes) on success — each spec is the line-form
+    # args fork_tool takes for that fork — or one error string.
+    try:
+        decoded = json.loads(payload)
+    except json.JSONDecodeError as e:
+        return (f'error: the fork batch payload is not valid JSON ({e.msg} at '
+                f'character {e.pos}); re-issue the batch with well-formed JSON in the '
+                'literal block')
+    if not isinstance(decoded, list):
+        return ('error: the fork batch payload must be a JSON array of fork '
+                'definitions, e.g. '
+                '[{"paths": ["src/a.py", "tests/test_a.py"], "subtask": "add retry '
+                'handling and a regression test"}]')
+    if len(decoded) < MIN_FORKS:
+        return (f'error: fork needs at least {MIN_FORKS} independent subtasks in one '
+                f'batch (you issued {len(decoded)}); if the work does not split into '
+                f'{MIN_FORKS} or more disjoint subtasks, do it yourself')
+    if len(decoded) > MAX_FORKS:
+        return (f'error: a fork batch holds at most {MAX_FORKS} fork definitions in '
+                f'one batch (you issued {len(decoded)}); do the remaining subtasks '
+                'yourself, or fork them in a later batch after the join')
+    field_errors: list[str] = []
+    parsed: list[tuple[list[str], list[str], frozenset[int] | None]] = []
+    for i, definition in enumerate(decoded):
+        if not isinstance(definition, dict):
+            field_errors.append(
+                f'fork {i}: each definition must be a JSON object with a "paths" '
+                'list and a "subtask" string')
+            continue
+        paths = definition.get('paths')
+        subtask = definition.get('subtask')
+        todos = definition.get('todos')
+        if (not isinstance(paths, list) or not paths
+                or not all(isinstance(p, str) and p.strip() for p in paths)):
+            field_errors.append(
+                f'fork {i}: "paths" must be a non-empty list of file paths')
+            continue
+        if not isinstance(subtask, str) or not subtask.strip():
+            field_errors.append(
+                f'fork {i}: "subtask" must be a non-empty string')
+            continue
+        if todos is not None and (
+                not isinstance(todos, list)
+                or not all(isinstance(t, int) and not isinstance(t, bool)
+                           and t >= 1 for t in todos)):
+            field_errors.append(
+                f'fork {i}: "todos" must be a list of todo ids (positive integers)')
+            continue
+        args: list[str] = list(paths)
+        if todos:
+            args += ['--todos', ','.join(str(t) for t in todos)]
+        args.append(subtask)
+        claims = _fork_claims(args, ctx)
+        if isinstance(claims, str):
+            field_errors.append(f'fork {i}: {claims[len("error: "):]}')
+            continue
+        claim_paths, todo_ids = claims
+        parsed.append((args, claim_paths, todo_ids))
+    if field_errors:
+        return ('error: the fork batch was not launched; fix the definitions and '
+                're-issue the whole batch:\n'
+                + '\n'.join(f'- {e}' for e in field_errors))
+    specs: list[tuple[list[str], list[str], frozenset[int] | None]] = []
+    notes: list[str] = []
+    claimed: dict[str, int] = {}
+    assigned_rows: dict[int, int] = {}
+    for i, (args, claim_paths, todo_ids) in enumerate(parsed):
+        # Claims and row assignments are all-or-nothing per fork: a refused fork must
+        # not leave a partial claim or assignment behind that starves a later one.
+        conflict = next((rel for rel in claim_paths if rel in claimed), None)
+        row_conflict = (
+            next((rid for rid in todo_ids if rid in assigned_rows), None)
+            if todo_ids else None)
+        if conflict is not None:
+            notes.append(
+                f'fork {i}: {conflict} is already claimed by another fork in this '
+                'batch; file sets must be disjoint, so this fork was not launched')
+        elif row_conflict is not None:
+            notes.append(
+                f'fork {i}: todo {row_conflict} is already assigned to another fork '
+                'in this batch; each checklist row must belong to exactly one fork, '
+                'so this fork was not launched')
+        else:
+            for rel in claim_paths:
+                claimed[rel] = i
+            for rid in (todo_ids or ()):
+                assigned_rows[rid] = i
+            specs.append((args, claim_paths, todo_ids))
+    if len(specs) < MIN_FORKS:
+        # Conflicts shrank the batch below the minimum: a 2-fork batch is not a fork
+        # batch, so refuse the whole thing (with the conflict notes) and let the
+        # parent re-split.
+        refusal = (f'only {len(specs)} valid fork(s) remain after claim or row '
+                   f'conflicts; fork needs at least {MIN_FORKS} in one batch; '
+                   're-split the work with disjoint file sets and rows')
+        if notes:
+            return 'error: ' + '\n'.join(notes) + '\n' + refusal
+        return f'error: {refusal}'
+    return specs, notes
+
+
 _FORK_TOOL_BLOCK_RE = re.compile(
     r'\[tool:([^\]]+)\]\n(.*?)\n\[/tool:\1\]', re.DOTALL)
 
@@ -3106,23 +3222,26 @@ def _join_transcript(messages: list[dict[str, str]]) -> list[dict[str, str]]:
 
 async def fork_tool(args: list[str],
                     ctx: ToolContext | None = None) -> tuple[str, list[dict[str, str]]]:
-    """`fork <path> [path...] "subtask"` — fork the implementor: a concurrent copy of this
-    agent that starts from its complete transcript (up to the fork point) and works one
-    independent subtask on a disjoint file set. The fork is a nested tool loop with the
-    implementor's own system prompt: it reads freely (working-tree reads, read-only git,
-    sandboxed computation), its writes are confined to its claimed files (write_scope), and it
-    may run validation — a command scoped to its own files runs in parallel with the sibling
-    forks, while any broader command serializes on the batch's shared lock. It has no network,
-    It shares the parent's checklist and may complete the rows the parent assigned via
-    --todos (never add rows or reject findings); it has no network, no review-request, no
-    punt, and cannot fork again. It terminates with `$ submit` (completion_mode='submit').
+    """One fork of the implementor: a concurrent copy of this agent that starts from its
+    complete transcript (up to the fork point) and works one independent subtask on a disjoint
+    file set. The fork is a nested tool loop with the implementor's own system prompt: it
+    reads freely (working-tree reads, read-only git, sandboxed computation), its writes are
+    confined to its claimed files (write_scope), and it may run validation: a command scoped
+    to its own files runs in parallel with the sibling forks, while any broader command
+    serializes on the batch's shared lock. It shares the parent's checklist and may complete
+    the rows the parent assigned via --todos (never add rows or reject findings); it has no
+    network, no review-request, no punt, and cannot fork again. It terminates with
+    `$ submit` (completion_mode='submit').
 
-    Returns (report, transcript): the report is the fork's submit payload prefixed with its
-    claimed files (or an error string when the fork failed), and the transcript is the fork's
-    conversation since the fork point, shaped by _join_transcript. The dispatch joins the
-    transcripts back into the parent's history in fork (issue) order. Multiple `fork` commands
-    in one batch (at least MIN_FORKS) run concurrently; their file sets must be disjoint
-    (enforced by run_with_tools' dispatch preflight)."""
+    `args` are the line-form arguments of one fork definition (file paths, an optional
+    --todos id list, and the subtask). The implementor loop never dispatches fork through
+    the command registry: the parent issues ONE `$ fork` command whose JSON payload holds
+    the whole batch (see _fork_batch_specs), and the loop calls this function once per
+    definition, concurrently. Returns (report, transcript): the report is the fork's submit
+    payload prefixed with its claimed files (or an error string when the fork failed), and
+    the transcript is the fork's conversation since the fork point, shaped by
+    _join_transcript; the loop joins the transcripts back into the parent's history in
+    definition (issue) order."""
     if ctx is None:
         return 'error: fork needs an implementor context.', []
     parsed = _fork_claims(args, ctx)
@@ -3460,18 +3579,24 @@ def agnostic_tool_commands(ctx: ToolContext | None = None) -> dict[str, ToolComm
                             lambda args, _c=ctx: punt_tool(args, _c)),
         'fork': ToolCommand(
             'fork', CATEGORY_FORK,
-            '$ fork <path> [path...] [--todos id,id...] "subtask"',
-            'fork yourself to work one independent subtask on a disjoint file set in '
-            'parallel: the fork starts from your complete transcript and is a copy of you; '
-            'a pure fork batch — 3-5 fork commands in one turn and nothing else (at least '
-            '3: one or two is doing it yourself) — is the only multi-command turn allowed, '
-            'and the forks\' file sets must be disjoint; optionally pin the checklist rows '
-            'the fork should fix and mark off with --todos (it may complete only those, and '
-            'each row goes to at most one fork per batch); each fork reads freely, writes '
-            'only its claimed files, may run validation (commands scoped to its own files '
-            'run in parallel, broader commands serialize on a shared lock), and its '
-            'transcript is joined back into this conversation in the order the forks were '
-            'issued — then audit it and validate the integrated tree',
+            f'$ fork {LITERAL_BLOCK_OPEN}<JSON array of 3-5 fork '
+            f'definitions>{LITERAL_BLOCK_CLOSE}',
+            'fork yourself to work 3-5 independent subtasks on disjoint file sets in '
+            'parallel: the payload is a JSON array of fork definitions in the literal '
+            'block, each definition {"paths": [file paths the fork claims], "subtask": '
+            '"the work", "todos": [checklist row ids it may complete, optional]}; each '
+            'fork starts from your complete transcript and is a copy of you; the forks\' '
+            'file sets must be disjoint (overlapping claims are refused) and each '
+            'checklist row goes to at most one fork; one or two "forks" is doing it '
+            'yourself, so fork only when the work genuinely splits 3-5 ways; each fork '
+            'reads freely, writes only its claimed files, may run validation (commands '
+            'scoped to its own files run in parallel, broader commands serialize on a '
+            'shared lock), and its transcript is joined back into this conversation in '
+            'the order the definitions appear — then audit it and validate the '
+            'integrated tree',
+            # The implementor loop calls fork_tool directly per definition (the batch
+            # arrives as one JSON-payload command; see _fork_batch_specs) — this handler
+            # keeps direct dispatch working for other callers and tests.
             lambda args, _c=ctx: fork_tool(args, _c)),
     }
     if review_submission_enabled(ctx):
@@ -3574,13 +3699,14 @@ def tool_instructions(ctx: ToolContext | None = None, *, interactive: bool = Fal
         protocol = (
             'PROTOCOL: A response carries exactly one tool command: a single line that begins '
             'with `$`, as the final line of the response with nothing after it (any trailing '
-            'text rejects the turn and no command runs). The one exception is a pure fork '
-            'batch: 3-5 `$ fork` lines and nothing else — forks work in parallel. A line that '
-            'does not begin with `$` is prose and is never executed, even if it looks like a '
-            'command (if you copy a command from a tool result, keep its leading `$`). Give at '
-            'most one short progress sentence before the command; do not add an ellipsis, a '
-            'status glyph, a period, or any other trailing text. Never batch a terminal '
-            'command with a tool command. '
+            'text rejects the turn and no command runs). A fork batch is one such command: '
+            '`$ fork` with a JSON array of fork definitions in the literal block (3-5 '
+            'definitions; the forks work in parallel). A line that does not begin with `$` '
+            'is prose and is never executed, even if it looks like a command (if you copy a '
+            'command from a tool result, keep its leading `$`). Give at most one short '
+            'progress sentence before the command; do not add an ellipsis, a status glyph, '
+            'a period, or any other trailing text. Never batch a terminal command with a '
+            'tool command. '
             + completion_protocol + '\n\n'
             'Valid:\n'
             'I fixed the argument parser and am rerunning its generated-project test.\n'
@@ -3793,20 +3919,20 @@ def _parse_command_line(line: str) -> PendingCommand | None:
 
 
 # Maximum commands the extractor will collect from a single turn. The protocol allows one
-# command per response, except a pure fork batch (3-5 `$ fork` lines); more than this is
-# almost certainly a protocol error (or a runaway) and would produce an unmanageably large
-# result block.
+# command per response; collecting more exists only to diagnose a violating turn, and a
+# turn holding more than this is almost certainly a protocol error (or a runaway) that
+# would produce an unmanageably large result block.
 MAX_COMMANDS_PER_TURN = 5
 
 
 def extract_pending_commands(text: Any) -> list[PendingCommand]:
     """All trailing `$` commands encoded at the end of a response, in order.
-    The protocol allows at most one command per response, except a pure fork
-    batch of up to MAX_COMMANDS_PER_TURN `$ fork` lines; each command is its
-    own line beginning with `$`. A command may span multiple lines when its
-    argument uses a Unicode-delimited literal block. A single trailing `$ command` glued to the end of a
-    sentence is also recognized (backward compat). Returns an empty list
-    when the response does not end with a command."""
+    The protocol allows at most one command per response; the extractor still collects
+    up to MAX_COMMANDS_PER_TURN so a violating turn can be diagnosed and bounced as a
+    whole. Each command is its own line beginning with `$`. A command may span multiple
+    lines when its argument uses a Unicode-delimited literal block. A single trailing
+    `$ command` glued to the end of a sentence is also recognized (backward compat).
+    Returns an empty list when the response does not end with a command."""
     if not isinstance(text, str):
         return []
     merged = _merge_literal_block_lines(text.splitlines())
@@ -4329,8 +4455,8 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                          max_consecutive_failures: int | None = None,
                          history: list[dict[str, str]] | None = None) -> Any:
     """Drive one LLM exchange with the fake terminal: call the mapper, and if
-    the response ends with a `$` command (one per response, except a pure
-    fork batch), execute it and feed the untrusted-wrapped output back in a
+    the response ends with a `$` command (one per response), execute it and feed the
+    untrusted-wrapped output back in a
     follow-up call, repeating until the response ends with the context's
     terminal command. The mapper must be single-result (n_results=1).
 
@@ -4475,9 +4601,8 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                 if has_command_line:
                     block = (
                         'PROTOCOL REJECTION: The command in your response was not run. A '
-                        'response carries exactly one tool command — a single `$` line, as the '
-                        'final line of the response with nothing after it (the one exception: '
-                        'a pure fork batch, 3-5 `$ fork` lines and nothing else). Remove the '
+                        'response carries exactly one tool command: a single `$` line, as the '
+                        'final line of the response with nothing after it. Remove the '
                         'trailing text (prose, an ellipsis, a status glyph, a closing quote) '
                         'and re-issue the command.')
                 elif refusal:
@@ -4493,8 +4618,7 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                         'so nothing was executed. A response carries exactly one tool command: '
                         'a single line that begins with `$` (for example `$ git show '
                         'HEAD:src/main.py` or `$ PAGE=2 git diff <base> -- <path>`), as the '
-                        'final line of the response with nothing after it (the one exception: '
-                        'a pure fork batch, 3-5 `$ fork` lines and nothing else). A line that '
+                        'final line of the response with nothing after it. A line that '
                         'does not begin with `$` is prose, even if it looks like a command, and '
                         'is never executed — if you copied a command from a tool result, keep '
                         'its leading `$`. '
@@ -4685,12 +4809,11 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             if ctx.phase.startswith('implement'):
                 clear_completed_todo_checkpoint(ctx)
             return completion
-        # One command per response: the only multi-command turn is a pure fork batch (3-5
-        # `$ fork` lines and nothing else). A terminal command in the batch was already
-        # bounced or completed above, so what reaches here is tool commands only.
-        pure_fork_batch = ('fork' in commands
-                           and all(pc.name == 'fork' for pc in pending_cmds))
-        if len(pending_cmds) > 1 and not pure_fork_batch:
+        # One command per response, no exceptions (a fork batch is one command whose JSON
+        # payload holds the whole batch). A terminal command in a multi-command response
+        # was already bounced or completed above, so what reaches here is tool commands
+        # only.
+        if len(pending_cmds) > 1:
             if protocol_bounces < MAX_PROTOCOL_BOUNCES:
                 protocol_bounces += 1
                 if debug:
@@ -4699,17 +4822,16 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                 log(f'tools: one command per response (bounce {protocol_bounces}/'
                     f'{MAX_PROTOCOL_BOUNCES})')
                 last_protocol_issue = (
-                    'response held more than one command (one command per response, '
-                    'except a pure fork batch)')
+                    'response held more than one command (one command per response)')
                 feedback = (
                     f'PROTOCOL VIOLATION: one command per response. Your response ended '
-                    f'with {len(pending_cmds)} command lines, and none of them ran. The '
-                    'only multi-command turn is a pure fork batch (3-5 `$ fork` lines and '
-                    'nothing else). Issue the commands one at a time: send one now, wait '
-                    'for its result, then send the next. To read several files at once, '
-                    'pass every path to a single read-file or find-in-file command; to '
-                    'complete or reject several checklist rows at once, pass every id to '
-                    'one todo command.')
+                    f'with {len(pending_cmds)} command lines, and none of them ran. Issue '
+                    'the commands one at a time: send one now, wait for its result, then '
+                    'send the next. To read several files at once, pass every path to a '
+                    'single read-file or find-in-file command; to complete or reject '
+                    'several checklist rows at once, pass every id to one todo command; '
+                    'to fork the work in parallel, issue one `$ fork` command whose '
+                    'payload is a JSON array of fork definitions in the literal block.')
                 messages.extend([
                     {'role': 'assistant', 'content': text},
                     {'role': 'user', 'content': feedback},
@@ -4720,10 +4842,10 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                 f'({last_protocol_issue})')
         finished_batch_bounces = 0
         empty_finish_bounces = 0
-        # Execute the command (or the pure fork batch) and collect its result. `fork`
-        # commands run concurrently (their forks work disjoint file sets, verified
-        # below) and their transcripts are joined back into this history in issue
-        # order; a single ordinary command runs by itself.
+        # Execute the command and collect its result. A fork command is the whole batch
+        # (its JSON payload holds every fork definition): its forks work disjoint file
+        # sets, run concurrently, and their transcripts are joined back into this
+        # history in issue order; a single ordinary command runs by itself.
         protocol_bounces = 0
         names = ', '.join(c.name for c in pending_cmds)
         if debug:
@@ -4734,81 +4856,37 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
         fork_idx = [i for i, pc in enumerate(pending_cmds)
                     if pc.name == 'fork' and pc.name in commands]
         launch_idx: list[int] = []
+        notes: list[str] = []
+        specs: list[tuple[list[str], list[str], frozenset[int] | None]] = []
         if fork_idx:
-            # A fork batch holds at least MIN_FORKS forks: one or two "forks" is delegation
-            # with extra steps (the work does not actually parallelize). Mixing other
-            # commands into a fork batch is refused upstream by the one-command-per-response
-            # check — a pure fork batch is the only multi-command turn — so every pending
-            # command that reaches the dispatch is a fork. A refused command gets an error
-            # result and does not execute.
-            if len(fork_idx) < MIN_FORKS:
-                for i in fork_idx:
-                    preflight_errors[i] = (
-                        f'error: fork needs at least {MIN_FORKS} independent subtasks in one '
-                        f'batch (you issued {len(fork_idx)}); if the work does not split into '
-                        f'{MIN_FORKS} or more disjoint subtasks, do it yourself')
+            # One command per response, so at most one fork command reaches the dispatch,
+            # and it is the whole batch: its payload is a JSON array of fork definitions
+            # that _fork_batch_specs validates against the working tree, the live
+            # checklist, and each other definition. A refused batch gets one error result
+            # and launches nothing.
+            i = fork_idx[0]
+            payload = pending_cmds[i].args[0] if pending_cmds[i].args else ''
+            parsed = _fork_batch_specs(payload, ctx)
+            if isinstance(parsed, str):
+                preflight_errors[i] = parsed
             else:
-                # Dispatch invariants, checked before any fork launches: claims within the
-                # batch must be disjoint (no two forks edit the same file), and assigned todo
-                # rows must be disjoint too (no two forks work the same checklist row — the
-                # finding-level analogue of the file-claim rule, which also pins each fork's
-                # subtask scope to its rows, not just its files).
-                claimed: dict[str, int] = {}
-                assigned_rows: dict[int, int] = {}
-                batch: list[tuple[str, list[str], frozenset[int] | None]] = []
-                for i in fork_idx:
-                    parsed = _fork_claims(pending_cmds[i].args, ctx)
-                    if isinstance(parsed, str):
-                        preflight_errors[i] = parsed
-                        continue
-                    claims, todo_ids = parsed
-                    # Claims and row assignments are all-or-nothing: a refused fork must not
-                    # leave a partial claim or assignment behind that starves a later, valid
-                    # one.
-                    conflict = next((rel for rel in claims if rel in claimed), None)
-                    row_conflict = (
-                        next((rid for rid in todo_ids if rid in assigned_rows), None)
-                        if todo_ids else None)
-                    if conflict is not None:
-                        preflight_errors[i] = (
-                            f'error: {conflict} is already claimed by another fork in this '
-                            'batch; file sets must be disjoint, so this fork was not launched')
-                    elif row_conflict is not None:
-                        preflight_errors[i] = (
-                            f'error: todo {row_conflict} is already assigned to another fork '
-                            'in this batch; each checklist row must belong to exactly one '
-                            'fork, so this fork was not launched')
-                    else:
-                        for rel in claims:
-                            claimed[rel] = i
-                        for rid in (todo_ids or ()):
-                            assigned_rows[rid] = i
-                        batch.append((str(pending_cmds[i].args[-1]), claims, todo_ids))
-                launch_idx = [i for i in fork_idx if i not in preflight_errors]
-                if launch_idx and len(launch_idx) < MIN_FORKS:
-                    # Claim conflicts shrank the batch below the minimum: a 2-fork batch is
-                    # not a fork batch, so refuse the whole thing and let the parent re-split.
-                    for i in launch_idx:
-                        preflight_errors[i] = (
-                            f'error: only {len(launch_idx)} valid fork(s) remain after claim '
-                            f'or row conflicts; fork needs at least {MIN_FORKS} in one '
-                            f'batch — re-split the work with disjoint file sets and rows')
-                    launch_idx = []
-                    batch = []
-                if launch_idx:
-                    # Sibling context for each fork's seed instruction, in issue order.
-                    lines = [f'- {task} — files: {", ".join(f"`{c}`" for c in cs)}'
-                             + (f' — todos: {", ".join(str(rid) for rid in sorted(ids))}'
-                                if ids else '')
-                             for task, cs, ids in batch]
-                    ctx.fork_siblings = ('## The forks in this batch (you are one of them)\n'
-                                         + '\n'.join(lines))
-                    # The batch's shared run lock: a fork's unscoped `run` command serializes
-                    # on it so the full suite never overlaps a sibling's in-flight edits.
-                    ctx.fork_batch_lock = asyncio.Lock()
-                    # Divvy the implementor's round budget across the batch (see the
-                    # fork round-budget note above the constants).
-                    ctx.fork_batch_size = len(launch_idx)
+                specs, notes = parsed
+                launch_idx = [i]
+                # Sibling context for each fork's seed instruction, in issue order.
+                batch = [(args[-1], claims, todo_ids)
+                         for args, claims, todo_ids in specs]
+                lines = [f'- {task} — files: {", ".join(f"`{c}`" for c in cs)}'
+                         + (f' — todos: {", ".join(str(rid) for rid in sorted(ids))}'
+                            if ids else '')
+                         for task, cs, ids in batch]
+                ctx.fork_siblings = ('## The forks in this batch (you are one of them)\n'
+                                     + '\n'.join(lines))
+                # The batch's shared run lock: a fork's unscoped `run` command serializes
+                # on it so the full suite never overlaps a sibling's in-flight edits.
+                ctx.fork_batch_lock = asyncio.Lock()
+                # Divvy the implementor's round budget across the batch (see the
+                # fork round-budget note above the constants).
+                ctx.fork_batch_size = len(specs)
 
         async def _execute(pc: PendingCommand) -> Any:
             return await execute_command(commands, pc.name, pc.args, page=pc.page)
@@ -4817,7 +4895,7 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
         fork_transcripts: list[list[dict[str, str]]] = []
         if launch_idx:
             # Fork-and-join: every fork starts from the parent's transcript up to the fork
-            # point — this round's fork commands included (the assistant message is appended
+            # point — this round's fork command included (the assistant message is appended
             # before the forks launch, so a fork's seeded conversation keeps strict role
             # alternation and sees exactly what the parent knew and decided) — works its
             # subtask concurrently, and its conversation is joined back into this history
@@ -4826,8 +4904,8 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             messages.append({'role': 'assistant', 'content': text})
             ctx.current_messages = messages
             ctx.current_fork_point = len(messages)
-            tasks = [asyncio.ensure_future(_execute(pending_cmds[i]))
-                     for i in launch_idx]
+            tasks = [asyncio.ensure_future(fork_tool(args, ctx))
+                     for args, _claims, _todo_ids in specs]
             try:
                 done = await asyncio.gather(*tasks)
             except BaseException:
@@ -4835,13 +4913,18 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                     t.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
-            for i, result in zip(launch_idx, done):
-                if isinstance(result, tuple):
-                    report, transcript = result
-                else:
-                    report, transcript = str(result), []
-                results_by_pc[i] = report
+            fork_reports: list[str] = []
+            for (_args, _claims, _todo_ids), (report, transcript) in zip(specs, done):
+                fork_reports.append(report)
                 fork_transcripts.append(transcript)
+            # One result for the batch: the conflict notes (when a definition was refused)
+            # plus the per-fork reports in definition order. Any fork failure marks the
+            # whole batch result as an error (one failure-budget count, not one per fork).
+            parts = notes + fork_reports
+            batch_result = '\n\n'.join(parts)
+            if any(part.startswith('error:') for part in parts):
+                batch_result = f'error: {batch_result}'
+            results_by_pc[launch_idx[0]] = batch_result
         for i, pc in enumerate(pending_cmds):
             if i in preflight_errors:
                 results_by_pc[i] = preflight_errors[i]
@@ -4880,8 +4963,7 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
         else:
             block = ('\n\n'.join(results)
                      + '\n\nIf you need more information, end your next response with exactly '
-                       'one `$` command line (the only exception: a pure fork batch of 3-5 '
-                       '`$ fork` lines). ' + _terminal_direction(ctx))
+                       'one `$` command line. ' + _terminal_direction(ctx))
             messages.extend([
                 {'role': 'assistant', 'content': text},
                 {'role': 'user', 'content': block},
