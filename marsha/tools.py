@@ -86,6 +86,12 @@ MAX_CITATION_BOUNCES = 2
 # Consecutive autonomous responses that violate the command protocol before failing the
 # implementor call. Valid tool progress resets this counter.
 MAX_PROTOCOL_BOUNCES = 3
+# A short line after a complete command is salvageable even when it carries words: in long
+# runs a degraded model appends trailing meta-prose ("... maybe throttle") that the bounce
+# feedback cannot cure. The per-line and total caps keep a real trailing paragraph (or a
+# pathological multi-line dump) on the bounce path, where the rejection quotes it back.
+TRAILING_SALVAGE_MAX_CHARS = 240
+TRAILING_SALVAGE_TOTAL_CHARS = 2000
 # Incomplete `$ finished` attempts are bounced with the authoritative todo list. The third
 # incomplete finish attempt fails the implementor call explicitly.
 MAX_INCOMPLETE_FINISH_ATTEMPTS = 3
@@ -3976,28 +3982,59 @@ def extract_pending_commands(text: Any) -> list[PendingCommand]:
     return [cmd] if cmd is not None else []
 
 
-def _strip_trailing_garbage(text: str) -> str:
-    """Drop standalone trailing garbage lines when they follow a complete command.
-
-    A model sometimes ends a turn with a stray non-prose line after its command — an
-    ellipsis (`...` / `…`), a status glyph (`⏳`, `⏎`), an asterisk or pipe divider —
-    that is not a tool command and carries no content. Salvage the command instead of
-    bouncing the same turn until the session is failed. A line with any letter or digit
-    (ASCII or Unicode) is prose or a hallucinated word and is kept: the turn bounces
-    and the model is told to remove the text after its command. Only salvages when the
-    stripped text still ends with a command; otherwise the text is returned unchanged.
+def _trailing_text_after_command(text: str) -> list[str]:
+    """The non-empty lines after a response's last command anchor: a `$` line, a
+    backticked command line, or a line carrying a literal-block delimiter. Capped at
+    three lines, for quoting the model's own trailing text back to it verbatim on a
+    protocol bounce.
     """
     lines = text.rstrip().splitlines()
-    removed = False
+    tail: list[str] = []
+    for line in reversed(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if (stripped.startswith('$') or stripped.startswith('`$')
+                or LITERAL_BLOCK_OPEN in stripped
+                or LITERAL_BLOCK_CLOSE in stripped):
+            break
+        tail.append(stripped)
+        if len(tail) >= 3:
+            break
+    tail.reverse()
+    return tail
+
+
+def _strip_trailing_garbage(text: str) -> str:
+    """Drop short trailing lines that follow a complete command.
+
+    A model sometimes ends a turn with stray lines after its command: an ellipsis
+    (`...`), a status glyph (`⏳`), or, as long runs show, short lines of
+    degraded meta-prose about the protocol itself ("... maybe throttle"). The command
+    is the turn's intent, so salvage it instead of bouncing the same turn until the
+    session is failed. A trailing line is salvageable when it is at most
+    TRAILING_SALVAGE_MAX_CHARS long, carries no `$` (a second command would) and no
+    literal-block delimiter, and the total salvaged tail stays within
+    TRAILING_SALVAGE_TOTAL_CHARS. Anything longer is kept: the turn bounces, and the
+    rejection quotes the offending lines back to the model verbatim. Only salvages
+    when the stripped text still ends with a command; otherwise the text is returned
+    unchanged.
+    """
+    lines = text.rstrip().splitlines()
+    removed = 0
+    total = 0
     while lines:
         tail = lines[-1].strip()
         # A line carrying a literal-block delimiter is protocol content (a command's
         # closing marker sits on its own line), never garbage: stop at the first one.
-        if (tail and len(tail) <= 16 and not re.search(r'\w', tail)
+        if (tail and len(tail) <= TRAILING_SALVAGE_MAX_CHARS
+                and '$' not in tail
                 and LITERAL_BLOCK_OPEN not in tail
-                and LITERAL_BLOCK_CLOSE not in tail):
+                and LITERAL_BLOCK_CLOSE not in tail
+                and total + len(tail) <= TRAILING_SALVAGE_TOTAL_CHARS):
             lines.pop()
-            removed = True
+            removed += 1
+            total += len(tail)
         else:
             break
     if not removed:
@@ -4573,8 +4610,8 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             normalized = _strip_trailing_garbage(text)
             if normalized != text:
                 if debug:
-                    debug_print('[tools] ignored trailing garbage line(s) after the command')
-                log('tools: ignored trailing garbage line(s) after the command')
+                    debug_print('[tools] dropped trailing text after the command (salvaged)')
+                log('tools: dropped trailing text after the command (salvaged)')
                 text = normalized
         pending_cmds = extract_pending_commands(text)
         if not pending_cmds:
@@ -4599,12 +4636,22 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                     ('unable', 'cannot', "can't", 'won\'t', 'refuse',
                      'impossible', 'not able', 'not possible')))
                 if has_command_line:
-                    block = (
-                        'PROTOCOL REJECTION: The command in your response was not run. A '
-                        'response carries exactly one tool command: a single `$` line, as the '
-                        'final line of the response with nothing after it. Remove the '
-                        'trailing text (prose, an ellipsis, a status glyph, a closing quote) '
-                        'and re-issue the command.')
+                    trailing = _trailing_text_after_command(text)
+                    if trailing:
+                        block = (
+                            'PROTOCOL REJECTION: The command in your response was not run '
+                            'because it was followed by text. Your response ended with: "'
+                            + '\n'.join(trailing)
+                            + '". That text is not a command and was not run. Re-issue the '
+                            'command with the `$` line as the final line of the response, '
+                            'with nothing after it.')
+                    else:
+                        block = (
+                            'PROTOCOL REJECTION: The command in your response was not run. A '
+                            'response carries exactly one tool command: a single `$` line, as the '
+                            'final line of the response with nothing after it. Remove the '
+                            'trailing text (prose, an ellipsis, a status glyph, a closing quote) '
+                            'and re-issue the command.')
                 elif refusal:
                     block = (
                         'That is not acceptable. You are required to implement the '

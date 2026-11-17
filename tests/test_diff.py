@@ -73,12 +73,18 @@ def _git_out(p: str, *args: str) -> str:
 
 def test_implementor_system_prompt_covers_checklist_and_response_protocol() -> None:
     prompt = diff.IMPL_SYSTEM_PROMPT
+    # The non-negotiable behaviors are a highlighted numbered block up front.
+    assert 'ABSOLUTE RULES' in prompt
+    assert 'with NOTHING after it' in prompt
     assert 'every todo item is implemented and tested' in prompt
     assert 'short progress sentence before issuing a tool' in prompt
     assert 'Never add prose, an ellipsis, or a status glyph after a tool command' in prompt
     assert '... (or any other trailing text)' not in prompt
     assert 'Two incomplete finish attempts are bounced; a third incomplete attempt stops' in prompt
     assert 'Do not stop until every specification requirement' in prompt
+    # The fork example must use the harness's real literal-block markers.
+    assert f'$ fork {tools.LITERAL_BLOCK_OPEN}' in prompt
+    assert '$ fork \u27e8\u27e8\u27e8' not in prompt
 
 
 def _spec_path(p: str) -> str:
@@ -1272,6 +1278,100 @@ def test_run_diff_implementor_exception_reports_summary(
     assert 'implementation failed' in output.out
     assert 'provider transport failed' in output.out
     assert 'Traceback' not in output.err
+
+
+def test_impl_request_resume_seed_points_at_the_tree() -> None:
+    # A restart after a tool-protocol death is seeded to resume from the working tree
+    # and the existing checklist, not to start the implementation over.
+    reason = ('3 consecutive invalid tool-protocol responses (tool commands were '
+              'followed by trailing text and rejected)')
+    req = diff._impl_request('T\n\nThe locked body.', '', 'main', False, '',
+                             resume_reason=reason)
+    assert 'A previous implementation session stopped' in req
+    assert reason in req
+    assert 'do not restart' in req
+    assert '$ todo list' in req
+    assert 'The locked body.' in req
+    plain = diff._impl_request('T\n\nThe locked body.', '', 'main', False, '')
+    assert 'A previous implementation session stopped' not in plain
+
+
+def test_run_diff_retries_protocol_dead_implementor_from_tree(
+        tmp_path: Any, capsys: Any) -> None:
+    # A tool-protocol death in the initial implementation does not fail the run: the
+    # working tree and the todo checklist carry the dead session's progress, so the
+    # harness restarts a fresh session seeded to resume from the tree.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    requests: list[str] = []
+
+    async def protocol_dead_once(ctx: tools.ToolContext, request: str,
+                                 *a: Any, **k: Any) -> str:
+        requests.append(request)
+        if len(requests) == 1:
+            raise tools.ToolFailureLimitExceeded(
+                '3 consecutive invalid tool-protocol responses (tool commands were '
+                'followed by trailing text and rejected)')
+        return await _impl_creates_file(ctx, request, *a, **k)
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+            patch.object(diff, '_run_implementor', new=protocol_dead_once), \
+            patch.object(diff, '_review_gate', new=_clean_review):
+        with _chdir(p):
+            rc = asyncio.run(diff.run_diff(
+                _args(source=_spec_path(p), review_cycles=1),
+                read_line=lambda: 'y'))
+    assert rc == 0
+    assert len(requests) == 2
+    assert 'A previous implementation session stopped' in requests[1]
+    assert 'implementation stopped' not in capsys.readouterr().out
+    # The resumed session's work was committed.
+    assert len(_git_out(p, 'log', '--oneline').splitlines()) == 2
+
+
+def test_run_diff_gives_up_after_protocol_retries_exhausted(
+        tmp_path: Any, capsys: Any) -> None:
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    calls = 0
+
+    async def protocol_dead(*a: Any, **k: Any) -> str:
+        nonlocal calls
+        calls += 1
+        raise tools.ToolFailureLimitExceeded(
+            '3 consecutive invalid tool-protocol responses (tool commands were '
+            'followed by trailing text and rejected)')
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+            patch.object(diff, '_run_implementor', new=protocol_dead):
+        with _chdir(p):
+            rc = asyncio.run(diff.run_diff(_args(source=_spec_path(p), review_cycles=1)))
+    assert rc == 1
+    assert calls == diff.IMPL_PROTOCOL_RETRIES + 1
+    assert 'implementation stopped' in capsys.readouterr().out
+    assert len(_git_out(p, 'log', '--oneline').splitlines()) == 1
+
+
+def test_run_diff_does_not_retry_non_protocol_implementor_failure(
+        tmp_path: Any, capsys: Any) -> None:
+    # Only tool-protocol deaths get the fresh-session retry; other ToolFailureLimitExceeded
+    # causes stop the run after the first attempt.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    calls = 0
+
+    async def tool_budget_dead(*a: Any, **k: Any) -> str:
+        nonlocal calls
+        calls += 1
+        raise tools.ToolFailureLimitExceeded('tool failure limit exceeded')
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+            patch.object(diff, '_run_implementor', new=tool_budget_dead):
+        with _chdir(p):
+            rc = asyncio.run(diff.run_diff(_args(source=_spec_path(p), review_cycles=1)))
+    assert rc == 1
+    assert calls == 1
+    assert 'implementation stopped' in capsys.readouterr().out
 
 
 def test_run_diff_primary_validation_unavailable_stops_early(

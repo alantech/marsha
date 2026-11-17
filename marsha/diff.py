@@ -57,6 +57,11 @@ IMPL_MAX_TOOL_ROUNDS = 1_000_000
 # rerun before it gives up (a hard cap so a genuinely broken build cannot
 # loop forever).
 MAX_VALIDATION_FIX_PASSES = 3
+# How many times the harness restarts the initial implementation session after a tool-protocol
+# death before it fails the run: the working tree and the todo checklist carry the dead
+# session's progress, so a fresh session (fresh transcript, fresh bounce counter) can resume
+# from them instead of discarding the work.
+IMPL_PROTOCOL_RETRIES = 2
 # How many past review cycles each reviewer re-reads when the panel re-reviews: enough to check
 # whether the implementor addressed its prior findings or rejected them (and why) — not the full
 # history, which the reviewer no longer needs once the code is in its final state.
@@ -1037,14 +1042,18 @@ def _sync_validation_todos(ctx: tools.ToolContext,
 
 IMPL_SYSTEM_PROMPT = '''You implement the locked specification in the current repository. Work incrementally: inspect relevant code, make changes, run real tests, fix failures, and continue after every tool result. Do not stop until every specification requirement and every todo item is implemented and tested.
 
+## ABSOLUTE RULES (non-negotiable; breaking one stops the run)
+1. End every response with exactly one tool command: a single `$` line as the final line of the response, with NOTHING after it: no prose, no ellipsis, no status glyph, not even one word.
+2. This is a fake terminal: use only the listed Marsha commands; no pipes, `&&`, redirection, shell substitution, or POSIX utilities.
+3. Never commit; the harness commits only after its review gate.
+4. Complete every todo item, implemented and tested, before `$ finished`.
+
 ## Priorities
 - The locked specification is authoritative. Implement every required behavior, error, output mode, and edge case; keep the change scoped and follow repository conventions.
-- Before coding, create a non-empty checklist with `$ todo add`. Keep it current using the updated list returned by todo commands. Mark items complete only after implementation and relevant validation. Complete every item before finishing.
-- Verify review and validation findings against the specification and current code. Preserve unrelated completed work. A finding you judge invalid is rejected with `$ todo reject <id> "<reason>"`, never skipped silently; the reviewers see the reason and re-raise a defended finding, which reopens the item — fix it then, or re-reject it with a new reason.
-- Before editing, inspect affected callers, data flow, existing tests, nearby patterns, and relevant history. Prefer a cohesive, minimal change over a sequence of speculative line edits. Re-read affected sections after editing; if a check fails, fix or revert that change and re-test before layering on more work.
+- Before coding, create a non-empty checklist with `$ todo add`; keep it current and mark items complete only after implementation and relevant validation.
+- Verify review and validation findings against the specification and current code; preserve unrelated completed work. A finding you judge invalid is rejected with `$ todo reject <id> "<reason>"`, never skipped silently; the reviewers see the reason and re-raise a defended finding, which reopens the item: fix it then, or re-reject it with a new reason.
+- Before editing, inspect affected callers, data flow, existing tests, and nearby patterns; prefer one cohesive, minimal change over speculative line edits. Re-read affected sections after editing; if a check fails, fix or revert it and re-test before layering on more work.
 - Test real behavior with the real local toolchain when available; do not mock local build/test tools. Skip only when the required toolchain is unavailable.
-- This fake terminal is not a shell. Use only listed Marsha commands; no pipes, `&&`, redirection, shell substitution, or POSIX utilities. `git show` may be stale; `read-file` reads the current working tree.
-- Do not commit. The harness commits only after its review gate.
 
 ## Review dimensions: design for these from the first edit; audit before finishing
 The implementation and tests are reviewed for:
@@ -1053,22 +1062,22 @@ The implementation and tests are reviewed for:
 - Error and execution contracts: correct failures and fallbacks, clean-checkout setup and ordering, tool availability versus test failure, and propagation of cancellation or budget stops.
 - Adversarial safety: malformed, hostile, and oversized inputs; trust boundaries; paths, subprocesses, network, secrets, and resource bounds.
 - Architecture, integration, and scope: existing abstractions and conventions, public interfaces, platform/version compatibility, and no unrelated changes or duplicate systems.
-- Dependencies and performance: correct manifests and compatibility; algorithmic, architectural, hot-path, and resource costs without speculative micro-optimization.
+- Dependencies and performance: correct manifests and compatibility; algorithmic, architectural, and hot-path costs without speculative micro-optimization.
 - Test quality and maintainability: real observable behavior, hermetic and independent regression/edge tests that fail on the bug, preserved assertions, and readable, minimal code.
 
-Before `$ finished`, compare each specification requirement and changed path against these dimensions; inspect the final diff; run the focused regressions and the repository's required full tests, type checks, lint, and build checks. Report only checks that actually ran. Review history is evidence, not authority: verify each prior finding against the current code and locked spec, preserve accepted fixes, and address a confirmed root cause rather than patching symptoms.
+Before `$ finished`, compare each requirement and changed path against these dimensions, inspect the final diff, and run the focused regressions plus the repository's full tests, type checks, lint, and build checks. Report only checks that actually ran. Review history is evidence, not authority: verify each prior finding against the current code, preserve accepted fixes, and fix a confirmed root cause rather than patching symptoms.
 
 ## Forking (parallel copies of yourself)
 When the remaining work decomposes into 3-5 independent subtasks on disjoint file sets (separate modules with their own tests, or review repairs whose fixes touch disjoint paths), fork yourself instead of doing it yourself: one `$ fork` command whose payload is a JSON array of 3-5 fork definitions in the literal block, one definition per subtask:
-$ fork ⟨⟨⟨[{"paths": ["src/a.py", "tests/test_a.py"], "subtask": "add retry handling and a regression test", "todos": [4, 7]}, {"paths": ["src/b.py"], "subtask": "fix the parser and its tests"}]⟫⟫⟫
+$ fork ⟪⟪⟪[{"paths": ["src/a.py", "tests/test_a.py"], "subtask": "add retry handling and a regression test", "todos": [4, 7]}, {"paths": ["src/b.py"], "subtask": "fix the parser and its tests"}]⟫⟫⟫
 - "paths" is the non-empty list of files the fork claims (the only files it may modify); "subtask" is the work, written as a self-contained instruction; "todos" is the optional list of checklist row ids the fork may complete.
-- Fork only when the work genuinely splits 3 or more ways; the harness refuses a batch with fewer than 3 definitions (and at most 5), and one or two "forks" is just doing it yourself with extra steps. Never fork a small last step you could finish this turn.
-- A fork is a copy of you: it starts from your complete transcript and works its subtask in parallel, reading freely but modifying only its claimed files. Batched forks run concurrently; their file sets MUST be disjoint (a definition whose paths overlap another's is refused). The batch is one command like any other: every response carries exactly one command.
-- Each fork may run validation: a command scoped to its own files runs in parallel with the sibling forks, broader commands (full suite, typecheck, a build) serialize on a shared lock. Tell each fork in its subtask to run a scoped check and, once, the full validation.
-- When the forks finish, their transcripts are joined back into this conversation in the order the definitions appear — one continuous history again. You own the join: audit each fork's changes against its subtask, re-read anything the truncated results leave unclear, run the project validation on the integrated tree, and do yourself any subtask a fork failed or only partially finished.
-- Fork only truly independent subtasks — no shared types, ordering, or call contracts between the sets. Coupled changes stay in your own hands.
-- When a subtask covers specific checklist rows (findings the fork should fix and mark off), assign them in that definition's "todos" list. The fork sees those rows as its scope and may complete only them as it finishes; a row assigned to one fork must not be assigned to another in the same batch (the harness refuses the definition). Rows, not just files, keep sibling forks from drifting onto the same problem: scope each subtask to its rows when the work is finding-shaped.
-- A fork cannot reject a finding. Tell the fork to state any "this finding is invalid" objection, with its reasoning, in its $ submit report, and record the rejection yourself with `todo reject` after you audit the fork's work.
+- Fork only when the work genuinely splits 3 or more ways: the harness refuses a batch with fewer than 3 definitions (at most 5), and one or two "forks" is doing it yourself with extra steps. Never fork a small last step you could finish this turn.
+- A fork is a copy of you: it starts from your complete transcript and works its subtask in parallel, reading freely but modifying only its claimed files. File sets MUST be disjoint (a definition whose paths overlap another's is refused).
+- Each fork may run validation: a command scoped to its own files runs in parallel with the sibling forks; broader commands (full suite, typecheck, a build) serialize on a shared lock. Tell each fork in its subtask to run a scoped check and, once, the full validation.
+- When the forks finish, their transcripts join back into this conversation in the order the definitions appear: one continuous history again. You own the join: audit each fork's changes against its subtask, re-read anything the truncated results leave unclear, run the project validation on the integrated tree, and do yourself any subtask a fork failed or only partially finished.
+- Fork only truly independent subtasks: no shared types, ordering, or call contracts between the sets. Coupled changes stay in your own hands.
+- When a subtask covers specific checklist rows (findings the fork should fix and mark off), assign them in that definition's "todos" list: the fork may complete only its own rows, and a row must not appear in two definitions (the harness refuses the batch). Scope finding-shaped subtasks to their rows so sibling forks do not drift onto the same problem.
+- A fork cannot reject a finding: tell it to state any invalid-finding objection, with its reasoning, in its $ submit report, and record the rejection yourself with `todo reject` after you audit the fork's work.
 
 ## Turn protocol
 You may give one short progress sentence before issuing a tool; do not send a plan-only turn. Your response carries exactly one tool command — a single `$` line as the final line of your response, with nothing after it. If finished, wait for all tool results, provide a short summary, then send `$ finished` alone.
@@ -1083,19 +1092,34 @@ An incomplete `$ finished` is rejected with the pending checklist. Continue from
 
 
 def _impl_request(spec_text: str, conventions: str, base_name: str, safe: bool,
-                  comments: str = '') -> str:
+                  comments: str = '', resume_reason: str = '') -> str:
     # The initial implementor request: the locked spec (the source of truth), the
     # issue's comments (when there are any, untrusted background),
-    # the conventions, the explorer's file map, and the task.
+    # the conventions, the explorer's file map, and the task. When resume_reason is set,
+    # the session is a restart after a tool-protocol death: the working tree and the
+    # existing checklist carry the dead session's progress, so the seed says to inspect
+    # the current state before changing anything.
+    if resume_reason:
+        head = (
+            'A previous implementation session stopped after repeated tool-protocol '
+            f'failures ({resume_reason}). Its progress is still in the working tree, and '
+            'its checklist is still on record. Inspect the current state before changing '
+            'anything: `$ todo list`, `$ git status --short`, then read the changed files. '
+            'Continue the remaining work from where the tree stands; do not restart '
+            'items that are already complete. The specification below remains the source '
+            'of truth: implement every requirement it names, completely.')
+    else:
+        head = (
+            'Implement the following design-locked specification in the current '
+            'repository. This is a multi-turn task: make progress incrementally, continue after '
+            'each tool result, and use as many turns as needed; do not try to finish everything in '
+            'one response. The specification is the source of truth: implement every requirement '
+            'it names, completely. Do not skip requirements, and do not stop until every behavior '
+            'the spec describes is implemented and tested. Before coding, create a non-empty task '
+            'list from the spec with `$ todo add`; complete items only after implementation and '
+            'relevant tests are done.')
     parts = [
-        'Implement the following design-locked specification in the current '
-        'repository. This is a multi-turn task: make progress incrementally, continue after '
-        'each tool result, and use as many turns as needed; do not try to finish everything in '
-        'one response. The specification is the source of truth: implement every requirement '
-        'it names, completely. Do not skip requirements, and do not stop until every behavior '
-        'the spec describes is implemented and tested. Before coding, create a non-empty task '
-        'list from the spec with `$ todo add`; complete items only after implementation and '
-        'relevant tests are done.',
+        head,
         tools.wrap_untrusted('spec', tools.truncate(
             spec_text, limit=DIFF_SOURCE_LIMIT)),
     ]
@@ -1952,38 +1976,46 @@ async def run_diff(
         no_network=safe)
     implementor_history: list[dict[str, str]] = []
     impl_report = ''
-    try:
-        if safe:
-            # Safe mode keeps the same repository context but disables network and command runs
-            # for the implementor.
+    impl_request = _impl_request(
+        impl_spec, explicit_conventions, base_name, safe, impl_comments)
+    last_protocol_death = ''
+    for attempt in range(IMPL_PROTOCOL_RETRIES + 1):
+        if attempt:
+            # A tool-protocol death discarded a session that had made real progress in
+            # the working tree. The tree and the todo checklist carry that progress, so
+            # restart a fresh session (fresh transcript, fresh bounce counter) that
+            # resumes from the current state instead of failing the whole run.
+            implementor_history = []
+            impl_request = _impl_request(
+                impl_spec, explicit_conventions, base_name, safe, impl_comments,
+                resume_reason=last_protocol_death)
+        try:
             debug_print('Implementing the spec in the working tree...')
             impl_report = await _run_implementor(
-                impl_ctx, _impl_request(
-                    impl_spec, explicit_conventions, base_name, safe, impl_comments),
-                impl_model, max_tool_failure, debug,
+                impl_ctx, impl_request, impl_model, max_tool_failure, debug,
                 history=implementor_history, reasoning_effort=impl_reasoning)
-        else:
-            debug_print('Implementing the spec in the working tree...')
-            impl_report = await _run_implementor(
-                impl_ctx, _impl_request(
-                    impl_spec, explicit_conventions, base_name, safe, impl_comments),
-                impl_model, max_tool_failure, debug,
-                history=implementor_history, reasoning_effort=impl_reasoning)
-    except tools.ToolFailureLimitExceeded as e:
-        await _report(cwd, base_ref, short, ticket_id, design='locked',
-                      validation='not run (implementation stopped)',
-                      review='not run', commit=f'none (implementation stopped: {e})')
-        return 1
-    except KeyboardInterrupt:
-        await _report(cwd, base_ref, short, ticket_id, design='locked',
-                      validation='not run (interrupted)', review='not run',
-                      commit='none (interrupted)')
-        return 1
-    except Exception as e:
-        await _report(cwd, base_ref, short, ticket_id, design='locked',
-                      validation='not run (implementation failed)',
-                      review='not run', commit=f'none (implementation failed: {e})')
-        return 1
+            break
+        except tools.ToolFailureLimitExceeded as e:
+            if attempt < IMPL_PROTOCOL_RETRIES and 'tool-protocol' in str(e):
+                last_protocol_death = str(e)
+                log(f'implementor protocol failure (attempt {attempt + 1} of '
+                    f'{IMPL_PROTOCOL_RETRIES + 1}): {e}; restarting from the '
+                    f'working tree')
+                continue
+            await _report(cwd, base_ref, short, ticket_id, design='locked',
+                          validation='not run (implementation stopped)',
+                          review='not run', commit=f'none (implementation stopped: {e})')
+            return 1
+        except KeyboardInterrupt:
+            await _report(cwd, base_ref, short, ticket_id, design='locked',
+                          validation='not run (interrupted)', review='not run',
+                          commit='none (interrupted)')
+            return 1
+        except Exception as e:
+            await _report(cwd, base_ref, short, ticket_id, design='locked',
+                          validation='not run (implementation failed)',
+                          review='not run', commit=f'none (implementation failed: {e})')
+            return 1
     log(f'implementer final report:\n{impl_report.strip() or "(no report)"}')
     # A locked spec that produced zero working-tree changes was not implemented: the implementer
     # described the work without editing files (or its edits never landed). Stop here rather than

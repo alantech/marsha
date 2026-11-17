@@ -1815,7 +1815,10 @@ def test_submit_completion_mode_runs_tools_before_final_answer() -> None:
 
 
 def test_submit_completion_mode_fails_closed_on_malformed_tool_batches() -> None:
-    mapper = ScriptedMapper(['$ list-tree\ntrailing prose']
+    # Trailing text longer than the salvage cap is not salvageable: every response
+    # bounces and the third consecutive bounce fails the call. (Short trailing prose
+    # is salvaged instead: see test_trailing_prose_after_command_is_salvaged.)
+    mapper = ScriptedMapper(['$ list-tree\n' + 'trailing prose ' * 20]
                             * (tools.MAX_PROTOCOL_BOUNCES + 1))
     ctx = tools.ToolContext('review', completion_mode='submit')
 
@@ -2202,11 +2205,39 @@ def test_implementor_fails_on_third_incomplete_finish_attempt() -> None:
     assert 'attempt 2/3' in mapper.calls[2][-1]['content']
 
 
-def test_trailing_text_rejects_tool_command_then_retries() -> None:
-    # Trailing PROSE (a line with letters) is not salvageable: the command does not run
-    # and the model is told to remove the text after its command.
+def test_trailing_prose_after_command_is_salvaged() -> None:
+    # A short trailing prose line after a complete command (the pattern that killed the
+    # out64 run: a valid command plus one line of degraded meta-commentary) is
+    # salvageable: the command runs, no bounce happens, and the stripped response is
+    # what the transcript records, so the trailing line never re-enters the context.
     mapper = ScriptedMapper([
-        '$ list-tree\nDone for now.\n',
+        '$ list-tree\n... tool perhaps accepted on retry loop.\n',
+        'The tree is inspected.\n$ finished',
+    ])
+    ctx = tools.ToolContext('implement')
+    task = tools.add_todo_item(ctx, 'Implement and test the requested change.')
+    task.completed = True
+    with patch.object(tools, 'execute_command', new=AsyncMock(return_value='TREE')) as execute:
+        result = asyncio.run(tools.run_with_tools(mapper, 'Implement the spec.', ctx))
+
+    assert result == 'The tree is inspected.'
+    assert len(mapper.calls) == 2
+    assert execute.await_count == 1
+    assert '[tool:list-tree]' in mapper.calls[1][-1]['content']
+    assert 'PROTOCOL REJECTION' not in mapper.calls[1][-1]['content']
+    assistant = [m for m in mapper.calls[1] if m['role'] == 'assistant']
+    assert assistant == [{'role': 'assistant', 'content': '$ list-tree'}]
+
+
+def test_trailing_text_rejects_tool_command_then_retries() -> None:
+    # Trailing PROSE longer than the salvage cap is not salvageable: the command does
+    # not run, the rejection quotes the model's own trailing line back to it verbatim,
+    # and the model re-issues.
+    mapper = ScriptedMapper([
+        '$ list-tree\nThis fake protocol rejects the command only when preceding prose '
+        'is present, and the earlier examples in this same transcript were accepted '
+        'with prose, so the rule must be hidden somewhere and I cannot find it in the '
+        'current context, so I am adding this note to explain the retry.\n',
         'The prior command was rejected; reissuing it.\n$ list-tree',
         'The tree is inspected.\n$ finished',
     ])
@@ -2221,6 +2252,9 @@ def test_trailing_text_rejects_tool_command_then_retries() -> None:
     assert execute.await_count == 1
     assert 'PROTOCOL REJECTION' in mapper.calls[1][-1]['content']
     assert 'was not run' in mapper.calls[1][-1]['content']
+    # The model's own trailing line is quoted back verbatim.
+    assert ('This fake protocol rejects the command only when preceding prose '
+            'is present,') in mapper.calls[1][-1]['content']
 
 
 def test_trailing_glyph_is_salvaged_not_bounced() -> None:
@@ -2245,16 +2279,23 @@ def test_trailing_glyph_is_salvaged_not_bounced() -> None:
 
 
 def test_strip_trailing_garbage_rules() -> None:
-    # Salvage: standalone non-prose lines (no letter or digit) after a complete command.
+    # Salvage: short trailing lines after a complete command, including short prose
+    # lines (the degraded meta-commentary that bounced every turn of the out64 run).
     assert tools._strip_trailing_garbage('$ list-tree\n...\n') == '$ list-tree'
     assert tools._strip_trailing_garbage('$ list-tree\n…') == '$ list-tree'
     assert tools._strip_trailing_garbage('$ list-tree\n⏳\n') == '$ list-tree'
     assert tools._strip_trailing_garbage('$ list-tree\n⏳⏳\n') == '$ list-tree'
     assert tools._strip_trailing_garbage('$ list-tree\n***\n') == '$ list-tree'
-    # Prose or hallucinated words (any letter/digit, ASCII or Unicode) are kept: the turn
-    # bounces and the model is told to remove the trailing text.
+    # Short prose lines are salvaged too (one or several): the command is the turn's intent.
     for text in ('$ list-tree\nDone.\n', '$ list-tree\nwaswo\n',
-                 '$ list-tree\nпож\n', '$ list-tree\n1\n'):
+                 '$ list-tree\nпож\n', '$ list-tree\n1\n',
+                 '$ list-tree\n... tool perhaps accepted on retry loop.\n',
+                 '$ list-tree\nDone.\nWait, maybe not.\n'):
+        assert tools._strip_trailing_garbage(text) == '$ list-tree'
+    # A line with a `$` (a second command) or longer than the salvage cap is kept: the
+    # turn bounces and the rejection quotes the trailing text back to the model.
+    for text in ('$ list-tree\n$ git status\n',
+                 '$ list-tree\n' + 'x' * 241 + '\n'):
         assert tools._strip_trailing_garbage(text) == text
     # A literal-block closing marker is protocol content, never garbage: stripping stops
     # at the marker, and garbage AFTER the marker is still salvaged around it.
