@@ -348,6 +348,32 @@ def test_run_personas_forwards_reasoning_and_seed() -> None:
     assert captured['seed'] == 9
 
 
+def test_run_personas_appends_scope_note_to_system_prompt() -> None:
+    # The diff review gate scopes every reviewer to the locked spec via scope_note; it must
+    # reach each reviewer's SYSTEM prompt (which survives compaction, unlike the user message)
+    # and stay out of the prompt when not given.
+    systems: list[Any] = []
+
+    class FakeMapper:
+        def __init__(self, system: Any, **k: Any) -> None:
+            systems.append(system)
+
+        async def run(self, user: Any) -> Any:
+            return 'NO FINDINGS'
+
+    with patch.object(p, 'get_mapper', new=lambda *a, **k: FakeMapper(*a, **k)):
+        reviewers = [('Sage', 'you are sage', 1)]
+        asyncio.run(p.run_personas(
+            reviewers, 'msg', 'model', 'review', tool_ctx=None,
+            scope_note='\n\nScoped to the spec.'))
+    assert systems and 'Scoped to the spec.' in systems[0]
+    systems.clear()
+    with patch.object(p, 'get_mapper', new=lambda *a, **k: FakeMapper(*a, **k)):
+        asyncio.run(p.run_personas(
+            reviewers, 'msg', 'model', 'review', tool_ctx=None))
+    assert systems and 'Scoped to the spec.' not in systems[0]
+
+
 def test_chatgpt_mapper_includes_seed_and_effort() -> None:
     # ChatGPTMapper forwards seed and reasoning_effort into the request (seed for reproducibility
     # on providers that honor it; gpt-5-mini ignores it harmlessly).

@@ -550,7 +550,15 @@ def test_cycle_fix_request_carries_findings_and_validation_evidence() -> None:
     assert '[tool:ci-review-findings]' in request
     assert '[tool:validation-results]' in request
     assert 'trace the violated contract to its root cause' in request
-    assert 'focused regression test' in request
+    # The repair must treat the finding as one instance of a class (fix the whole class, DRY),
+    # not make a minimal patch for the reported case.
+    assert 'whole class of similar defects' in request
+    assert 'regression tests covering the class' in request
+    assert 'one shared mechanism rather than an ' in request
+    # And a finding the spec does not ground is rejected, never patched as a courtesy.
+    assert 'a finding is confirmed only if it shows the ' in request
+    assert 'Do not patch a finding you have rejected' in request
+    assert '$ todo reject <id> "<reason>"' in request
 
 
 def test_cycle_fix_request_shows_closed_findings() -> None:
@@ -1005,6 +1013,39 @@ def test_review_gate_history_block_is_scoped_to_each_reviewer(tmp_path: Any) -> 
     assert ('rejected by the implementor (not re-raised in a later cycle, settled) — '
             '"kit\'s was rejected"') in kit_block
     assert 'rejected by the implementor' not in rosa_block
+
+
+def test_review_gate_scopes_panel_to_the_locked_spec(tmp_path: Any) -> None:
+    # The diff gate scopes the panel to the locked specification: the message marks the spec as
+    # the COMPLETE contract (spec_scoped), and every reviewer's system prompt gets the scope
+    # note (it survives compaction, unlike the user message). Out-of-spec robustness/perf/style
+    # concerns are not findings — they are what kept `marsha diff` from converging.
+    captured: dict[str, Any] = {}
+
+    async def fake_review_pass(*a: Any, **k: Any) -> list[Any]:
+        captured['message'] = a[1]
+        captured['scope_note'] = k.get('scope_note', '')
+        return []
+
+    async def fake_evidence_gate(findings: Any, *a: Any, **k: Any) -> Any:
+        return findings
+
+    p = str(tmp_path)
+    _git_repo(p, {'a.py': 'x = 1\n'})
+    with open(os.path.join(p, 'new.py'), 'w') as f:
+        f.write('y = 2\n')  # a change, so the gate does not skip an empty diff
+    with patch.object(diff, '_review_pass', new=fake_review_pass), \
+         patch.object(diff, 'evidence_gate', new=fake_evidence_gate):
+        with _chdir(p):
+            asyncio.run(diff._review_gate(p, 'main', 'main', 'spec', 'test-model',
+                                          False, constraints='', validation_report=''))
+    assert 'COMPLETE contract' in captured['message']
+    assert 'are NOT findings' in captured['message']
+    # The general quality scope is the standalone `marsha review` mode, not the diff gate.
+    assert 'general correctness, safety, and code-quality standards' not in captured['message']
+    assert 'Scope of this review (overrides your general charge)' in captured['scope_note']
+    assert 'COMPLETE contract' in captured['scope_note']
+    assert 'are NOT findings' in captured['scope_note']
 
 
 def test_review_loop_rejects_reach_review_history_and_settle() -> None:

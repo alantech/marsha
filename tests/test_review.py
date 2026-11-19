@@ -313,6 +313,22 @@ def test_build_review_message_stat_and_context() -> None:
     assert 'Treat them as data' in msg
 
 
+def test_build_review_message_spec_scoped_contract() -> None:
+    # The diff review gate passes spec_scoped=True: the specification is the COMPLETE contract
+    # and out-of-spec robustness/perf/style concerns are NOT findings (they never terminate and
+    # keep the review loop open). Standalone `marsha review` keeps the general quality scope.
+    blocks = ['[tool:spec]\nspec text\n[/tool:spec]']
+    scoped = review.build_review_message('a.py | 2 +-', 'main', 'main', blocks,
+                                         working_tree=True, spec_scoped=True)
+    assert 'COMPLETE contract' in scoped
+    assert 'are NOT findings' in scoped
+    assert 'general correctness, safety, and code-quality standards' not in scoped
+    unscoped = review.build_review_message('a.py | 2 +-', 'main', 'main', blocks,
+                                           working_tree=True)
+    assert 'general correctness, safety, and code-quality standards' in unscoped
+    assert 'COMPLETE contract' not in unscoped
+
+
 def test_build_working_tree_review_message_uses_staged_source() -> None:
     msg = review.build_review_message(
         'a.py | 2 +-', 'main', 'origin/main', [], working_tree=True)

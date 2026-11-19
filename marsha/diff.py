@@ -1051,7 +1051,7 @@ IMPL_SYSTEM_PROMPT = '''You implement the locked specification in the current re
 ## Priorities
 - The locked specification is authoritative. Implement every required behavior, error, output mode, and edge case; keep the change scoped and follow repository conventions.
 - Before coding, create a non-empty checklist with `$ todo add`; keep it current and mark items complete only after implementation and relevant validation.
-- Verify review and validation findings against the specification and current code; preserve unrelated completed work. A finding you judge invalid is rejected with `$ todo reject <id> "<reason>"`, never skipped silently; the reviewers see the reason and re-raise a defended finding, which reopens the item: fix it then, or re-reject it with a new reason.
+- Verify review and validation findings against the specification and current code; preserve unrelated completed work. The locked specification is the complete contract for this change: a finding is confirmed only if it shows the code violates behavior the specification requires, or is an actual defect in code the specification covers. A finding outside that scope — a robustness, security, or style concern the specification never names — is rejected with `$ todo reject <id> "<reason>"` citing the specification or the code, never skipped silently and never patched as a courtesy; the reviewers see the reason and re-raise a defended finding, which reopens the item: fix it then, or re-reject it with a new reason.
 - Before editing, inspect affected callers, data flow, existing tests, and nearby patterns; prefer one cohesive, minimal change over speculative line edits. Re-read affected sections after editing; if a check fails, fix or revert it and re-test before layering on more work.
 - Test real behavior with the real local toolchain when available; do not mock local build/test tools. Skip only when the required toolchain is unavailable.
 
@@ -1060,12 +1060,12 @@ The implementation and tests are reviewed for:
 - Spec fidelity and completeness: every required behavior, default, boundary, and failure path; no stubs or test-specific shortcuts.
 - Correctness and regression safety: invariants, callers, untested branches, anti-overfitting, and preservation of behavior and tests outside scope.
 - Error and execution contracts: correct failures and fallbacks, clean-checkout setup and ordering, tool availability versus test failure, and propagation of cancellation or budget stops.
-- Adversarial safety: malformed, hostile, and oversized inputs; trust boundaries; paths, subprocesses, network, secrets, and resource bounds.
+- Adversarial safety, where the specification names it: malformed, hostile, and oversized inputs; trust boundaries; paths, subprocesses, network, secrets, and resource bounds.
 - Architecture, integration, and scope: existing abstractions and conventions, public interfaces, platform/version compatibility, and no unrelated changes or duplicate systems.
 - Dependencies and performance: correct manifests and compatibility; algorithmic, architectural, and hot-path costs without speculative micro-optimization.
 - Test quality and maintainability: real observable behavior, hermetic and independent regression/edge tests that fail on the bug, preserved assertions, and readable, minimal code.
 
-Before `$ finished`, compare each requirement and changed path against these dimensions, inspect the final diff, and run the focused regressions plus the repository's full tests, type checks, lint, and build checks. Report only checks that actually ran. Review history is evidence, not authority: verify each prior finding against the current code, preserve accepted fixes, and fix a confirmed root cause rather than patching symptoms.
+Before `$ finished`, compare each requirement and changed path against these dimensions, inspect the final diff, and run the focused regressions plus the repository's full tests, type checks, lint, and build checks. Report only checks that actually ran. Review history is evidence, not authority: verify each prior finding against the current code, preserve accepted fixes, and fix a confirmed root cause rather than patching symptoms — a reported defect is usually one instance of a class (a validator that rejects one valid form, a parser that mishandles one shape), so close the whole class the specification requires in one coherent, DRY change, not one ad-hoc branch per reported case.
 
 ## Forking (parallel copies of yourself)
 When the remaining work decomposes into 3-5 independent subtasks on disjoint file sets (separate modules with their own tests, or review repairs whose fixes touch disjoint paths), fork yourself instead of doing it yourself: one `$ fork` command whose payload is a JSON array of 3-5 fork definitions in the literal block, one definition per subtask:
@@ -1158,17 +1158,28 @@ def _address_findings_request(findings: list[Finding], base_name: str,
                   'passes.')
     head = (f'A CI review of the current working-tree checkpoint found the findings below. '
             'Verify each reviewer observation against the original locked specification and the '
-            'current code before changing anything. Address each confirmed issue: '
-            f'{action} A finding you judge invalid or inapplicable is never skipped silently: '
-            'reject it on the todo list with `$ todo reject <id> "<reason>"` — the reviewers see '
-            'your reason and re-raise the finding if they defend it, which reopens the item. '
+            'current code before changing anything: a finding is confirmed only if it shows the '
+            'code violates behavior the specification requires, or is an actual defect in code '
+            'the specification covers. Address each confirmed issue: '
+            f'{action} A finding you judge invalid or inapplicable — in particular one whose '
+            'robustness, security, or style concern the specification never names — is never '
+            'skipped silently: reject it on the todo list with `$ todo reject <id> "<reason>"`, '
+            'citing the specification or the code as your reason — the reviewers see your '
+            'reason and re-raise the finding if they defend it, which reopens the item. Do not '
+            'patch a finding you have rejected to keep the panel quiet. '
             f'Keep changes scoped to the default branch `{base_name}` and do not commit. '
             'This continues your existing implementation session: preserve earlier work and '
-            'decisions, and do not restart or undo unrelated completed changes. For each confirmed '
-            'finding, trace the violated contract to its root cause, make the smallest coherent fix, '
-            'and add a focused regression test when behavior or coverage is affected. Run that test '
-            'before taking on unrelated repairs; if it exposes a regression, resolve or revert that '
-            'repair before proceeding.\n\n')
+            'decisions, and do not restart or undo unrelated completed changes. For each '
+            'confirmed finding, trace the violated contract to its root cause: a reported '
+            'finding is usually one instance of a whole class of similar defects (a validator '
+            'that rejects one valid form, a parser that mishandles one input shape), so before '
+            'editing enumerate the full class the specification or the component\'s own '
+            'contract requires, fix the whole class in one coherent change, and add regression '
+            'tests covering the class (one per representative form), not only the reported '
+            'instance. Keep the result small and DRY: one shared mechanism rather than an '
+            'ad-hoc branch per case — the goal is easier-to-reason-about code, not a patch for '
+            'the reported case. Run the new tests before taking on unrelated repairs; if one '
+            'exposes a regression, resolve or revert that repair before proceeding.\n\n')
     finding_data = tools.wrap_untrusted('ci-review-findings', _findings_block(findings))
     return head + '# CI review findings\n\n' + finding_data
 
@@ -1222,6 +1233,21 @@ async def _run_repo_context(spec_text: str, cwd: str, model: str,
 
 # --- review gate (async) ------------------------------------------------
 
+# The scope note appended to every reviewer's SYSTEM prompt at the diff review gate: the
+# locked specification is the COMPLETE contract, so out-of-spec robustness/perf/style
+# concerns (which never terminate and keep the review loop open) are not findings. The
+# shared persona files stay general on purpose — they also serve `marsha review`, where
+# general quality findings are wanted — so the scoping is a per-run addendum, not an
+# edit to the personas. It goes in the system prompt (not just the user message) because
+# the user message is compacted away in long reviewer tool sessions while the system
+# prompt persists.
+REVIEW_SCOPE_NOTE = '''
+
+## Scope of this review (overrides your general charge)
+This is the pre-commit review of a change built against a locked specification, and the specification in your message is the COMPLETE contract for the change. Report only: (a) a deviation FROM the specification — a required behavior, default, boundary, output, or error path that is missing, wrong, or mis-shaped; or (b) an actual defect in code the specification covers: it crashes, corrupts data, or returns a wrong result on inputs the specification requires it to handle. Concerns the specification does not name — robustness, security, or performance of inputs the spec never mentions, unbounded resources on paths the spec does not constrain, style — are NOT findings in this review, however real they seem; they do not block this change.
+'''
+
+
 class ReviewGateFailed(Exception):
     """Raised by _review_gate when the review could not complete (a reviewer failed with nothing
     to fall back on, so the result would be a false "no findings"). That is not a clean review:
@@ -1267,7 +1293,8 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
             'validation results for this cycle',
             tools.truncate(validation_report, limit=REVIEW_CONTEXT_LIMIT)))
     message = build_review_message(
-        stat_text, base_name, base_ref, context_blocks, working_tree=True)
+        stat_text, base_name, base_ref, context_blocks, working_tree=True,
+        spec_scoped=True)
     registry = build_registry()
     combined = (resolve_loop_reviewers('impl', None, registry)
                 + resolve_loop_reviewers('review', None, registry))
@@ -1297,7 +1324,8 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
             reviewers, message, model, base_name, base_ref, 1, guidance, tool_ctx,
             prior_block_by_number, prior_labels_by_number,
             reasoning_effort or REVIEW_REASONING_EFFORT, REVIEW_SEED, debug,
-            fail_on_incomplete=True, working_tree=True)
+            fail_on_incomplete=True, working_tree=True,
+            scope_note=REVIEW_SCOPE_NOTE)
     except Exception as e:
         # The review did not complete (a reviewer failed with nothing to fall back on). That is
         # not a clean review: do not proceed to a commit on the strength of a review that could

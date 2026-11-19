@@ -431,6 +431,7 @@ async def run_personas(
         reasoning_effort: str | None = None,
         seed: int | None = None,
         fail_on_incomplete: bool = False,
+        scope_note: str = '',
 ) -> list[Finding]:
     # Run every reviewer independently; return the flattened labeled findings. On a local
     # (serial) backend the reviewers run one at a time so each gets the whole server; otherwise
@@ -446,12 +447,18 @@ async def run_personas(
     # based) finding from colliding with a prior thread's label. `reasoning_effort` and `seed`,
     # when set, are forwarded to each reviewer's mapper (the review path passes them to make a
     # single pass more reliable and sampling as reproducible as the provider allows).
+    # `scope_note`, when set, is appended to EVERY reviewer's system prompt (after the findings
+    # contract): a per-run scope override. The diff review gate uses it to scope the panel to the
+    # locked specification; the system prompt — unlike the user message — survives compaction in
+    # long tool sessions.
     async def one(spec: tuple[str, str, int]) -> list[Finding]:
         name, body, review_number = spec
         system = body
         if guidance:
             system += f'\n\n{guidance}'
         system += FINDINGS_CONTRACT.format(review_number=review_number)
+        if scope_note:
+            system += scope_note
         # A fresh notes list per reviewer (the `notes` tool mutates it); the command set is the
         # same for all reviewers, so the instructions can be built from either copy.
         # A fresh notes list AND a fresh evidence ledger per reviewer (the git tool appends to
