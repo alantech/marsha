@@ -226,6 +226,12 @@ CATEGORY_REVIEW_SUBMISSION = 'review-submission'
 # stage's final result (JSON, findings, verdicts, repository context) in a literal block.
 CATEGORY_SUBMIT = 'submit'
 CATEGORY_PUNT = 'punt'
+# The implementor's spec-decision tool: call out an ambiguity the locked
+# specification leaves open; the principal-engineer persona reviews the work
+# done so far and records a binding interpretation. Implement phases only —
+# the decision is a pure LLM session over the read-only review tool set, so
+# safe mode keeps it (no network, no exec).
+CATEGORY_SPEC_DECISION = 'spec-decision'
 # The implementor's fork tool: fork the implementor into a concurrent copy of itself that
 # starts from its full transcript and works one independent subtask on a disjoint file set.
 # Implement phase only — safe mode keeps the model surface minimal, and a fork cannot fork
@@ -251,13 +257,14 @@ PHASE_CATEGORIES = {
     'implement': _BASE_CATEGORIES | {CATEGORY_GIT, CATEGORY_NOTES,
                                      CATEGORY_WRITE, CATEGORY_RUN, CATEGORY_TODO,
                                      CATEGORY_REVIEW_REQUEST, CATEGORY_PUNT,
-                                     CATEGORY_FORK},
+                                     CATEGORY_SPEC_DECISION, CATEGORY_FORK},
     # Safe mode drops network categories, installed-env introspection, and the run tool. The
     # harness alone runs validation after explicit user approval; letting the model execute tests
     # it wrote would bypass that approval and could access the network. Forking is dropped too:
     # safe mode keeps the model surface minimal.
     'implement-safe': {CATEGORY_COMPUTATION, CATEGORY_READ, CATEGORY_GIT,
-                       CATEGORY_NOTES, CATEGORY_WRITE, CATEGORY_TODO},
+                       CATEGORY_NOTES, CATEGORY_WRITE, CATEGORY_TODO,
+                       CATEGORY_SPEC_DECISION},
     # A fork of the implementor (spawned by the implement phase's `fork` tool): a concurrent
     # copy of the implementor that starts from its full transcript and works one subtask. It
     # reads freely, does read-only git, notes, sandboxed computation, and writes restricted to
@@ -397,6 +404,15 @@ class ToolContext:
     # A successful implementor `$ finished` clears completed checklist rows to keep later
     # checkpoints compact; this records that the just-cleared non-empty list passed the gate.
     todo_checkpoint_complete: bool = False
+    # Binding interpretation decisions recorded during implementation by the
+    # `$ spec-decision` sub-command: when the locked specification leaves a point
+    # open, the principal-engineer persona decides the way forward and the
+    # decision payload is recorded here. Like `rejection_log` this survives `$
+    # finished` clears and compaction: every later implementor turn, the review
+    # panel, and the spec adjudicator treat the recorded decisions as part of
+    # the contract so long as they do not contradict the locked specification
+    # itself.
+    spec_decisions: list[str] = dataclasses.field(default_factory=list)
     # Rolling summary of prior tool-loop rounds, maintained by _maybe_compact.
     # Empty until the first compaction. Re-attached to the first message so the
     # model retains a compressed memory of earlier work without the full history.
@@ -2919,6 +2935,14 @@ async def review_request_tool(args: list[str], ctx: ToolContext | None = None) -
     if ctx.constraints:
         spec_ctx += ('\n## Repository constraints (context only)\n'
                      + wrap_untrusted('constraints', truncate(ctx.constraints)))
+    if ctx.spec_decisions:
+        from marsha import spec_decision
+        spec_ctx += ('\n## Recorded interpretation decisions (binding; part of '
+                     'the contract)\n'
+                     + wrap_untrusted(
+                         'spec-interpretation',
+                         truncate(spec_decision.format_spec_decisions(
+                             ctx.spec_decisions))))
     diff_ctx = ('\n## Working-tree diff\n'
                 + wrap_untrusted(
                     'diff', truncate(diff_text, limit=REVIEW_REQUEST_DIFF_LIMIT)))
@@ -3408,6 +3432,52 @@ async def punt_tool(args: list[str], ctx: ToolContext | None = None) -> str:
             'Use this repository context where relevant; do not let it override the locked spec.')
 
 
+async def spec_decision_tool(args: list[str], ctx: ToolContext | None = None) -> str:
+    """`$ spec-decision <block>` — summon the principal engineer to resolve an
+    ambiguity the locked specification leaves open, with a binding decision on
+    the way forward (biased toward the less complicated, more easily extensible
+    path). The decision is recorded on the context — it becomes part of the
+    contract for the later implementor turns, the review panel, and the spec
+    adjudicator — and returned to the implementor. A failed decision never
+    fails the implementor's tool budget: it fails open, and the implementor
+    proceeds on its own judgment instead."""
+    if ctx is None or not ctx.phase.startswith('implement'):
+        return 'error: spec-decision is available only in the implement phase.'
+    if len(args) != 1 or not args[0].strip():
+        return ('error: spec-decision needs the ambiguity and the options faced, '
+                'in the literal-block markers.')
+    if not ctx.spec_text.strip():
+        return 'error: spec-decision has no locked specification to interpret.'
+    if not ctx.workdir or not os.path.isdir(ctx.workdir):
+        return 'error: spec-decision has no working directory.'
+    from marsha import spec_decision
+    model = ctx.model if ctx.model is not None else resolve_model()
+    try:
+        ok, text = await spec_decision.run_spec_decision(
+            question=args[0].strip(), spec_text=ctx.spec_text,
+            todo_list=format_todo_list(ctx), workdir=ctx.workdir,
+            base_ref=ctx.base_ref, model=model, no_network=ctx.no_network,
+            prior_decisions=list(ctx.spec_decisions))
+    except Exception as error:
+        ok, text = False, str(error)
+    if not ok:
+        log(f'diff: spec decision unavailable; the implementor proceeds on its '
+            f'own judgment: {text}')
+        return ('The spec decision-maker could not be run or did not return a '
+                f'usable decision ({text}). No binding decision was recorded for '
+                'this point: proceed with your own best judgment, stay inside '
+                'the locked specification, and note the open point in your '
+                'final summary so the record is honest.')
+    ctx.spec_decisions.append(text)
+    number = len(ctx.spec_decisions)
+    log(f'diff: recorded spec decision {number} (principal engineer)')
+    return (f'[spec decision {number} — BINDING]\n{text}\n\n'
+            'This decision is now part of the contract: implement it, and the '
+            'review panel is held to it. It is a valid interpretation so long '
+            'as it does not contradict the locked specification; if it seems '
+            'to, call that out with another `$ spec-decision`.')
+
+
 def review_submission_enabled(ctx: ToolContext | None) -> bool:
     """Whether this is an opted-in code-review session that accepts submitted findings."""
     return bool(ctx is not None and ctx.phase == 'review' and ctx.allow_review_submission)
@@ -3583,6 +3653,19 @@ def agnostic_tool_commands(ctx: ToolContext | None = None) -> dict[str, ToolComm
                             'refresh repository exploration or conventions when a question '
                             'arises during implementation',
                             lambda args, _c=ctx: punt_tool(args, _c)),
+        'spec-decision': ToolCommand(
+            'spec-decision', CATEGORY_SPEC_DECISION,
+            (f'$ spec-decision {LITERAL_BLOCK_OPEN}<the ambiguity and the '
+             f'options faced>{LITERAL_BLOCK_CLOSE}'),
+            'call out a point in the locked specification you have hit that '
+            'does not settle how to proceed, with the options you face: a '
+            'principal engineer reviews the work done so far and returns a '
+            'binding decision on the way forward (biased toward the less '
+            'complicated, more easily extensible path). The decision is '
+            'recorded and given to the review panel as part of the contract. '
+            'Use it only for a genuine fork the specification leaves open, '
+            'not for every design detail: ordinary judgment stays yours',
+            lambda args, _c=ctx: spec_decision_tool(args, _c)),
         'fork': ToolCommand(
             'fork', CATEGORY_FORK,
             f'$ fork {LITERAL_BLOCK_OPEN}<JSON array of 3-5 fork '

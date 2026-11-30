@@ -24,7 +24,7 @@ import pytest
 
 import marsha.backends as backends
 import marsha.backends.python as pypy
-from marsha import llm, tools
+from marsha import llm, spec_decision, tools
 from marsha.meta import MarshaMeta
 
 HAS_QUICKJS = importlib.util.find_spec('quickjs') is not None
@@ -481,6 +481,7 @@ def test_implement_safe_phase_drops_run_and_network() -> None:
     assert 'append-file' in impl
     assert 'run' in impl and 'run' not in impl_safe
     assert 'todo' in impl and 'todo' in impl_safe
+    assert 'spec-decision' in impl and 'spec-decision' in impl_safe
     assert 'web-search' in impl and 'web-search' not in impl_safe  # no network in safe mode
     assert 'run' not in tools.build_commands(tools.ToolContext('review', backend=b))
 
@@ -493,7 +494,7 @@ def test_backend_layers_tools_on_the_agnostic_base() -> None:
     assert set(cmds) == AGNOSTIC | PY_REGISTRY | ENV | \
         {'git', 'notes', 'write-file', 'replace-lines-in-file',
          'remove-lines-from-file', 'append-file', 'run', 'todo',
-         'review-request', 'punt', 'fork'}
+         'review-request', 'punt', 'spec-decision', 'fork'}
     assert {c.name for c in cmds.values() if c.category == tools.CATEGORY_WEB} \
         == {'web-search', 'view-web-page'}
     assert {c.name for c in cmds.values() if c.category == tools.CATEGORY_REGISTRY} == PY_REGISTRY
@@ -505,6 +506,60 @@ def test_backend_layers_tools_on_the_agnostic_base() -> None:
     assert {c.name for c in cmds.values() if c.category == tools.CATEGORY_WRITE} \
         == {'write-file', 'replace-lines-in-file', 'remove-lines-from-file', 'append-file'}
     assert {c.name for c in cmds.values() if c.category == tools.CATEGORY_RUN} == {'run'}
+
+
+def test_spec_decision_command_is_implement_phase_only() -> None:
+    # The principal-engineer decision is an implementor capability: it exists in both
+    # implement phases (the fork cannot call it — a fork of the implementor states such
+    # points in its $ submit report) and nowhere else.
+    b = backends.current()
+    for phase in ('implement', 'implement-safe'):
+        assert 'spec-decision' in set(
+            tools.build_commands(tools.ToolContext(phase, backend=b)))
+    for phase in ('gen', 'review', 'refine', 'fork'):
+        assert 'spec-decision' not in set(
+            tools.build_commands(tools.ToolContext(phase, backend=b)))
+
+
+def test_spec_decision_tool_rejects_out_of_phase_and_bad_args(tmp_path: Any) -> None:
+    out_of_phase = tools.ToolContext('review', spec_text='S', workdir=str(tmp_path))
+    assert asyncio.run(
+        tools.spec_decision_tool(['Q'], out_of_phase)).startswith('error:')
+    impl = tools.ToolContext('implement', spec_text='S', workdir=str(tmp_path))
+    assert asyncio.run(tools.spec_decision_tool([], impl)).startswith('error:')
+    assert asyncio.run(tools.spec_decision_tool([''], impl)).startswith('error:')
+    no_spec = tools.ToolContext('implement', workdir=str(tmp_path))
+    assert 'no locked specification' in asyncio.run(
+        tools.spec_decision_tool(['Q'], no_spec))
+
+
+def test_spec_decision_tool_records_a_binding_decision(tmp_path: Any) -> None:
+    decision = ('DECISION: keep the queue in-process\n'
+                'RATIONALE: r\nCONSTRAINTS: none')
+    ctx = tools.ToolContext('implement', spec_text='S', workdir=str(tmp_path))
+    with patch.object(spec_decision, 'run_spec_decision',
+                      new=AsyncMock(return_value=(True, decision))) as runner:
+        result = asyncio.run(tools.spec_decision_tool([decision], ctx))
+    assert ctx.spec_decisions == [decision]
+    assert 'BINDING' in result
+    assert decision in result
+    # The runner gets the implementor's question, locked spec, and the prior record.
+    assert runner.await_args is not None
+    assert runner.await_args.kwargs['question'] == decision
+    assert runner.await_args.kwargs['spec_text'] == 'S'
+    assert runner.await_args.kwargs['prior_decisions'] == []
+
+
+def test_spec_decision_tool_fails_open_without_an_error(tmp_path: Any) -> None:
+    # A failed decision must not burn the implementor's tool-failure budget: the result is
+    # not an 'error:' and nothing is recorded.
+    ctx = tools.ToolContext('implement', spec_text='S', workdir=str(tmp_path))
+    with patch.object(spec_decision, 'run_spec_decision',
+                      new=AsyncMock(return_value=(False, 'the session died'))):
+        result = asyncio.run(tools.spec_decision_tool(['Q'], ctx))
+    assert not result.startswith('error:')
+    assert ctx.spec_decisions == []
+    assert 'own best judgment' in result
 
 
 def test_write_file_writes_inside_tree(tmp_path: Any) -> None:

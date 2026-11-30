@@ -221,3 +221,36 @@ def test_adjudicate_rejected_finding_unparseable_fails_toward_mandate() -> None:
             'the locked spec text', rejected, 'r', re_raised, 'test-model'))
     assert verdict == 'mandate'
     assert 'no recognized verdict' in reason
+
+
+def test_render_adjudication_includes_recorded_decisions() -> None:
+    rejected = _finding('Sage', 'A1', 'the response body is unbounded')
+    re_raised = _finding('Sage', 'C3', 'the response body is unbounded again')
+    decisions = ['DECISION: a\nRATIONALE: r\nCONSTRAINTS: none']
+    rendered = diff_validation._render_adjudication(
+        'the locked spec text', rejected, 'the spec does not require a bound',
+        re_raised, spec_decisions=decisions)
+    assert '## Recorded interpretation decisions' in rendered
+    assert 'DECISION: a' in rendered
+    plain = diff_validation._render_adjudication(
+        'the locked spec text', rejected, 'the spec does not require a bound', re_raised)
+    assert '## Recorded interpretation decisions' not in plain
+
+
+def test_adjudicate_threads_spec_decisions() -> None:
+    rejected = _finding('Sage', 'A1', 'the response body is unbounded')
+    re_raised = _finding('Sage', 'C3', 'the response body is unbounded again')
+    with patch.object(
+            diff_validation, 'get_mapper',
+            return_value=_adjudication_mapper(
+                'CLOSE - the contract allows this.')) as gm:
+        verdict, reason = asyncio.run(diff_validation.adjudicate_rejected_finding(
+            'the locked spec text', rejected, 'the spec does not require a bound',
+            re_raised, 'test-model',
+            spec_decisions=['DECISION: a\nRATIONALE: r\nCONSTRAINTS: none']))
+    assert verdict == 'close'
+    assert reason == 'the contract allows this.'
+    # The decisions reach the adjudicator inside its case rendering, not just the prompt.
+    request = gm.return_value.run.await_args.args[0]
+    assert '## Recorded interpretation decisions' in request
+    assert 'DECISION: a' in request

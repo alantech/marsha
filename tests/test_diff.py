@@ -87,6 +87,22 @@ def test_implementor_system_prompt_covers_checklist_and_response_protocol() -> N
     assert '$ fork \u27e8\u27e8\u27e8' not in prompt
 
 
+def test_impl_system_prompt_documents_spec_decision() -> None:
+    prompt = diff.IMPL_SYSTEM_PROMPT
+    assert '$ spec-decision' in prompt
+    assert 'principal engineer' in prompt
+    assert 'less complicated' in prompt
+
+
+def test_review_scope_note_covers_interpretation_decisions() -> None:
+    # The scope note treats recorded interpretation decisions as part of the contract, while
+    # keeping the existing guarantees the panel tests assert on.
+    note = diff.REVIEW_SCOPE_NOTE
+    assert 'interpretation decisions' in note
+    assert 'COMPLETE contract' in note
+    assert 'are NOT findings' in note
+
+
 def _spec_path(p: str) -> str:
     return os.path.join(p, 'spec.mrsh')
 
@@ -407,6 +423,18 @@ def test_pr_title_and_body_has_required_sections() -> None:
     assert 'make test' in body
 
 
+def test_pr_title_and_body_includes_interpretation_decisions() -> None:
+    decisions = ['DECISION: a\nRATIONALE: r\nCONSTRAINTS: none']
+    _, body = diff._pr_title_and_body(
+        'Implement X', 'A spec about X.', 'make test', 'clean',
+        spec_decisions=decisions)
+    assert '## Interpretation decisions' in body
+    assert 'DECISION: a' in body
+    _, body_plain = diff._pr_title_and_body(
+        'Implement X', 'A spec about X.', 'make test', 'clean')
+    assert '## Interpretation decisions' not in body_plain
+
+
 def test_comments_section_extracts_comment_block() -> None:
     rendered = ('Issue #7: T\n\nThe body.\n\n# Comments so far\n'
                 'alice: a note\nbob: another note')
@@ -451,6 +479,26 @@ def test_implementor_receives_repository_map_and_constraints_each_pass() -> None
     assert 'src/core.py (main pipeline)' in mapper.system
     assert 'Use the configured pytest command.' in mapper.system
     assert 'locked spec wins' in mapper.system
+
+
+def test_run_implementor_appends_recorded_decisions() -> None:
+    # Recorded interpretation decisions are injected into the implementor system prompt as a
+    # binding part of the contract, on every turn.
+    ctx = tools.ToolContext(phase='implement')
+    ctx.spec_decisions = ['DECISION: take A\nRATIONALE: r\nCONSTRAINTS: none']
+    captured: dict[str, str] = {}
+
+    def make_mapper(system: str, **kwargs: Any) -> Any:
+        captured['system'] = system
+        return types.SimpleNamespace(n_results=1, model='test-model', system=system)
+
+    with patch.object(diff, 'get_mapper', side_effect=make_mapper), \
+         patch.object(tools, 'run_with_tools', new=AsyncMock(return_value='done')):
+        result = asyncio.run(diff._run_implementor(
+            ctx, 'Implement the locked spec.', 'test-model', 3, False))
+    assert result == 'done'
+    assert 'Recorded interpretation decisions' in captured['system']
+    assert 'DECISION: take A' in captured['system']
 
 
 # --- mocked LLM/validation stages ----------------------------------------------

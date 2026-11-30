@@ -48,6 +48,7 @@ from marsha.review import (REVIEW_CONTEXT_LIMIT, REVIEW_REASONING_EFFORT, REVIEW
                            _review_pass, build_review_message, default_branch, evidence_gate,
                            working_tree_clean, working_tree_diff_stat)
 from marsha.spec_check import analyze_spec
+from marsha.spec_decision import format_spec_decisions
 from marsha.utils import run_subprocess
 
 # Leave the per-call ceiling effectively out of the way for long native-backend implementations;
@@ -444,15 +445,21 @@ def _comments_section(spec_text: str) -> str:
 
 
 def _pr_title_and_body(commit_title: str, spec_text: str, validation_cmd: str,
-                       review_result: str) -> tuple[str, str]:
+                       review_result: str,
+                       spec_decisions: list[str] | None = None) -> tuple[str, str]:
     # The proposed PR title and body. The title follows the commit-title policy; the body has the
     # required ## Summary and ## Validation sections (validation reports what
-    # was actually run).
+    # was actually run), and an ## Interpretation decisions section when the run
+    # recorded any.
     validation = f'Ran `{validation_cmd}` (passed). Review gate: {review_result}.'
-    body = f'## Summary\n\n{
-        _spec_summary(
-            spec_text,
-            400)}\n\n## Validation\n\n{validation}\n'
+    body = f'## Summary\n\n{_spec_summary(spec_text, 400)}\n\n'
+    if spec_decisions:
+        body += ('## Interpretation decisions\n\n'
+                 'The specification left these points open; the principal '
+                 "engineer's binding decisions, recorded during "
+                 'implementation:\n\n'
+                 + format_spec_decisions(spec_decisions) + '\n\n')
+    body += f'## Validation\n\n{validation}\n'
     return commit_title, body
 
 
@@ -1050,6 +1057,7 @@ IMPL_SYSTEM_PROMPT = '''You implement the locked specification in the current re
 
 ## Priorities
 - The locked specification is authoritative. Implement every required behavior, error, output mode, and edge case; keep the change scoped and follow repository conventions.
+- When the locked specification leaves a genuine fork open — a point where two defensible implementations diverge and the choice only becomes visible once the finer details are being written — call it out with `$ spec-decision <the ambiguity and the options faced>`: a principal engineer reviews the work done so far and returns a binding decision, biased toward the less complicated and more easily extensible path. The decision is recorded and given to the review panel as part of the contract, so it binds the whole run. Use it only for a genuine fork the specification does not settle — ordinary design judgment stays yours. A fork of yours cannot call it: state such a point in the fork's $ submit report, and call it out yourself after the join.
 - Before coding, create a non-empty checklist with `$ todo add`; keep it current and mark items complete only after implementation and relevant validation.
 - Verify review and validation findings against the specification and current code; preserve unrelated completed work. The locked specification is the complete contract for this change: a finding is confirmed only if it shows the code violates behavior the specification requires, or is an actual defect in code the specification covers. A finding outside that scope — a robustness, security, or style concern the specification never names — is rejected with `$ todo reject <id> "<reason>"` citing the specification or the code, never skipped silently and never patched as a courtesy; the reviewers see the reason and re-raise a defended finding, which reopens the item: fix it then, or re-reject it with a new reason.
 - Before editing, inspect affected callers, data flow, existing tests, and nearby patterns; prefer one cohesive, minimal change over speculative line edits. Re-read affected sections after editing; if a check fails, fix or revert it and re-test before layering on more work.
@@ -1157,7 +1165,7 @@ def _address_findings_request(findings: list[Finding], base_name: str,
         action = ('fix the code (write-file), then rerun the project\'s validation (run) until it '
                   'passes.')
     head = (f'A CI review of the current working-tree checkpoint found the findings below. '
-            'Verify each reviewer observation against the original locked specification and the '
+            'Verify each reviewer observation against the locked specification (plus its recorded interpretation decisions, when any were recorded) and the '
             'current code before changing anything: a finding is confirmed only if it shows the '
             'code violates behavior the specification requires, or is an actual defect in code '
             'the specification covers. Address each confirmed issue: '
@@ -1204,6 +1212,14 @@ async def _run_implementor(ctx: tools.ToolContext, request: str, model: str,
                    + tools.wrap_untrusted(
                        'constraints', tools.truncate(
                            ctx.constraints, limit=DIFF_SOURCE_LIMIT)))
+    if ctx.spec_decisions:
+        system += ('\n\n## Recorded interpretation decisions (binding; part of the '
+                   'contract)\n'
+                   'The locked specification plus these decisions is the complete contract '
+                   'for this change. The principal engineer recorded each decision when the '
+                   'specification left a point open; implement them, and they stand so long '
+                   'as they do not contradict the specification itself.\n'
+                   + format_spec_decisions(ctx.spec_decisions))
     if ctx.run_whitelist:
         cmd_lines = '\n'.join(f'  {r.display}' for r in ctx.run_whitelist)
         system += (f'\nCommands you may run in this repository '
@@ -1244,7 +1260,7 @@ async def _run_repo_context(spec_text: str, cwd: str, model: str,
 REVIEW_SCOPE_NOTE = '''
 
 ## Scope of this review (overrides your general charge)
-This is the pre-commit review of a change built against a locked specification, and the specification in your message is the COMPLETE contract for the change. Report only: (a) a deviation FROM the specification — a required behavior, default, boundary, output, or error path that is missing, wrong, or mis-shaped; or (b) an actual defect in code the specification covers: it crashes, corrupts data, or returns a wrong result on inputs the specification requires it to handle. Concerns the specification does not name — robustness, security, or performance of inputs the spec never mentions, unbounded resources on paths the spec does not constrain, style — are NOT findings in this review, however real they seem; they do not block this change.
+This is the pre-commit review of a change built against a locked specification, and the specification in your message is the COMPLETE contract for the change, together with any recorded interpretation decisions in your message: binding decisions the principal engineer made where the specification left a point open, valid so long as they do not contradict the specification. A finding that merely contradicts a recorded decision is NOT a finding, unless it shows the decision contradicts the specification itself — that is a deviation FROM the specification, and must be reported. Report only: (a) a deviation FROM the specification — a required behavior, default, boundary, output, or error path that is missing, wrong, or mis-shaped; or (b) an actual defect in code the specification covers: it crashes, corrupts data, or returns a wrong result on inputs the specification requires it to handle. Concerns the specification does not name — robustness, security, or performance of inputs the spec never mentions, unbounded resources on paths the spec does not constrain, style — are NOT findings in this review, however real they seem; they do not block this change.
 '''
 
 
@@ -1265,7 +1281,8 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
                        validation_report: str,
                        review_history: list[tuple[list[Finding], dict[str, str]]] | None = None,
                        no_network: bool = False,
-                       reasoning_effort: str | None = None) -> list[Finding]:
+                       reasoning_effort: str | None = None,
+                       spec_decisions: list[str] | None = None) -> list[Finding]:
     # One code-review pass over the current working-tree diff. Validation is executed by the outer
     # cycle and supplied as evidence; the validation meta-reviewer reconciles it with these findings.
     #
@@ -1285,6 +1302,10 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
         return []
     context_blocks = [tools.wrap_untrusted(
         'spec', tools.truncate(spec_text, limit=REVIEW_CONTEXT_LIMIT))]
+    if spec_decisions:
+        context_blocks.append(tools.wrap_untrusted(
+            'spec-interpretation', tools.truncate(
+                format_spec_decisions(spec_decisions), limit=REVIEW_CONTEXT_LIMIT)))
     if constraints:
         context_blocks.append(tools.wrap_untrusted(
             'repository constraints', tools.truncate(constraints, limit=REVIEW_CONTEXT_LIMIT)))
@@ -1497,7 +1518,8 @@ async def _run_review_loop(
             constraints=constraints, validation_report=_validation_report(
                 checks),
             review_history=list(review_history), no_network=safe,
-            reasoning_effort=effective_review_reasoning)
+            reasoning_effort=effective_review_reasoning,
+            spec_decisions=list(impl_ctx.spec_decisions))
         # FIX 2 (consolidation): collapse same-root-cause findings across reviewers before the
         # harness reconciles, critiques, and hands them to the implementor. This shrinks a panel
         # that re-states one issue under many [Name-Label]s to roughly one item per root cause,
@@ -1557,7 +1579,8 @@ async def _run_review_loop(
                 continue
             orig, rejection_reason = prior
             verdict, adj_reason = await adjudicate_rejected_finding(
-                spec_text, orig, rejection_reason, f, model)
+                spec_text, orig, rejection_reason, f, model,
+                spec_decisions=list(impl_ctx.spec_decisions))
             adjudicated.append((f, verdict))
             if verdict == 'close':
                 closed_this_cycle.append(f)
@@ -1704,7 +1727,8 @@ async def _propose_and_maybe_refine(
     sha = (await _head_commit(cwd))[0]
     while True:
         title, body = _pr_title_and_body(
-            commit_title, spec_text, validation_cmd, review_result)
+            commit_title, spec_text, validation_cmd, review_result,
+            spec_decisions=list(impl_ctx.spec_decisions))
         print('\n' + '=' * 64)
         print('Proposed PR title:\n  ' + title)
         print('\nProposed PR body:\n' + body)
@@ -1776,6 +1800,10 @@ async def _propose_and_maybe_refine(
                 'Re-implementing the refined specification...',
                 file=sys.stderr)
             impl_ctx.spec_text = spec_text
+            # The recorded decisions interpreted the old specification: a re-locked spec
+            # restarts the interpretation record, or stale decisions would bind a
+            # different contract.
+            impl_ctx.spec_decisions.clear()
             # A refined design is a new implementation scope; old completed tasks must not
             # make its first review appear checklist-ready.
             impl_ctx.todo_items.clear()
