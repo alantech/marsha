@@ -1858,7 +1858,8 @@ async def _propose_and_maybe_refine(
             follow_sha = await _commit(
                 cwd, follow_title,
                 _pr_title_and_body(
-                    follow_title, spec_text, validation_cmd, review_result)[1])
+                    follow_title, spec_text, validation_cmd, review_result,
+                    spec_decisions=list(impl_ctx.spec_decisions))[1])
         except (Exception, KeyboardInterrupt) as e:
             print(f'error: the follow-up commit failed: {e}.', file=sys.stderr)
             return (0, commit_title, sha)
@@ -2160,7 +2161,8 @@ async def run_diff(
         commit_title = _commit_title(
             await _recent_commit_subjects(cwd), short, ticket_id)
         _commit_body = _pr_title_and_body(
-            commit_title, impl_spec, validation_cmd, review_result)[1]
+            commit_title, impl_spec, validation_cmd, review_result,
+            spec_decisions=list(impl_ctx.spec_decisions))[1]
         commit_sha = await _commit(cwd, commit_title, _commit_body)
     except (Exception, KeyboardInterrupt) as e:
         await _report(cwd, base_ref, short, ticket_id, design='locked',
