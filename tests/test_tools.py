@@ -302,7 +302,8 @@ def test_todo_tool_rejects_review_findings_with_reason() -> None:
         commands, 'todo', ['reject', '1', 'fixed and re-tested']))
     assert 'rejected todo 1' in out
     assert ctx.todo_items[0].rejection_reason == 'fixed and re-tested'
-    assert ctx.todo_items[0].completed and ctx.todo_items[0].rejected
+    item = ctx.todo_items[0]
+    assert item.completed and item.rejected
 
 
 def test_todo_tool_reject_refuses_own_tasks_and_empty_reasons() -> None:

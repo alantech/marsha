@@ -865,10 +865,12 @@ def _same_thread(a: Finding, b: Finding) -> bool:
     # Tolerates the positional label churn and the line drift that defeat exact matching.
     if str(a.get('name', '')) != str(b.get('name', '')):
         return False
-    fa, fb = _file_path(str(a.get('location', ''))), _file_path(str(b.get('location', '')))
+    fa, fb = _file_path(str(a.get('location', ''))), _file_path(
+        str(b.get('location', '')))
     if fa and fb and fa != fb:
         return False
-    ta, tb = _desc_tokens(str(a.get('desc', ''))), _desc_tokens(str(b.get('desc', '')))
+    ta, tb = _desc_tokens(str(a.get('desc', ''))), _desc_tokens(
+        str(b.get('desc', '')))
     if not ta or not tb:
         return False
     union = len(ta | tb)
@@ -912,7 +914,8 @@ async def _consolidate_panel_findings(
             reasoning_effort=review_reasoning, seed=REVIEW_SEED,
             prompt=_IMPL_CONSOLIDATE_PROMPT)
     except Exception as error:
-        log(f'diff: findings consolidation unavailable; keeping the panel as-is: {error}')
+        log(
+            f'diff: findings consolidation unavailable; keeping the panel as-is: {error}')
         return findings
 
 
@@ -961,7 +964,8 @@ def _cycle_fix_request(findings: list[Finding], checks: list[ValidationCheck],
         'issues in one coherent batch, preserving the spec and unrelated completed work.',
         request,
         '# CI validation results for this checkpoint\n\n'
-        + tools.wrap_untrusted('validation-results', _validation_report(checks)),
+        + tools.wrap_untrusted('validation-results',
+                               _validation_report(checks)),
     ]
     if closed_findings:
         parts.append(
@@ -1207,7 +1211,8 @@ def _address_findings_request(findings: list[Finding], base_name: str,
             'ad-hoc branch per case — the goal is easier-to-reason-about code, not a patch for '
             'the reported case. Run the new tests before taking on unrelated repairs; if one '
             'exposes a regression, resolve or revert that repair before proceeding.\n\n')
-    finding_data = tools.wrap_untrusted('ci-review-findings', _findings_block(findings))
+    finding_data = tools.wrap_untrusted(
+        'ci-review-findings', _findings_block(findings))
     return head + '# CI review findings\n\n' + finding_data
 
 
@@ -1298,7 +1303,8 @@ class ImplementorFailed(Exception):
 async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
                        model: str, debug: bool, constraints: str,
                        validation_report: str,
-                       review_history: list[tuple[list[Finding], dict[str, str]]] | None = None,
+                       review_history: list[tuple[list[Finding],
+                                                  dict[str, str]]] | None = None,
                        no_network: bool = False,
                        reasoning_effort: str | None = None,
                        spec_decisions: list[str] | None = None) -> list[Finding]:
@@ -1353,7 +1359,8 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
             # The block renders only this reviewer's findings but follows the full history:
             # a later cycle the reviewer was silent in still settles its threads, and only
             # a rejection in the newest cycle is neutral.
-            prior_block_by_number[number] = _reviewer_history_block(full_history, name)
+            prior_block_by_number[number] = _reviewer_history_block(
+                full_history, name)
             prior_labels_by_number[number] = own_labels
     tool_ctx = tools.ToolContext(
         phase='review', workdir=cwd, notes=[], require_evidence=True,
@@ -1449,7 +1456,8 @@ async def _run_review_loop(
         except (tools.ToolFailureLimitExceeded, KeyboardInterrupt):
             raise
         except Exception as error:
-            raise ImplementorFailed(f'todo checkpoint failed: {error}') from error
+            raise ImplementorFailed(
+                f'todo checkpoint failed: {error}') from error
 
     async def prepare_review_checkpoint(
             cycle: int) -> tuple[bool, list[ValidationCheck], list[Finding]]:
@@ -1568,7 +1576,8 @@ async def _run_review_loop(
         if closed_ids:
             log('diff: closed finding thread(s) refuted two cycles in a row: '
                 + ', '.join(sorted(closed_ids)))
-        panel_findings = [f for f in panel_findings if finding_id(f) not in closed_ids]
+        panel_findings = [
+            f for f in panel_findings if finding_id(f) not in closed_ids]
         # FIX 1 (adjudication): a finding the implementor rejected that the panel re-raises in a
         # later cycle is a first-class stalemate (it ate the final hours of run-58). Escalate the
         # thread ONCE to the spec-authority adjudicator (locked spec + the rejection reason + the
@@ -2050,7 +2059,8 @@ async def _create_pr_and_wait_ci(
                 print(f'[diff] CI: all runs passed for {short}.')
                 return (0, pr_url)
             if fix_rounds >= CI_FIX_MAX_ROUNDS:
-                failing = ', '.join(str(r.get('displayName', '?')) for r in failed)
+                failing = ', '.join(str(r.get('displayName', '?'))
+                                    for r in failed)
                 print(f'[diff] CI: still failing after {CI_FIX_MAX_ROUNDS} fix round(s) '
                       f'({failing}). Pull request: {pr_url}')
                 return (1, pr_url)

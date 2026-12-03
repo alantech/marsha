@@ -470,7 +470,8 @@ async def run_personas(
         rctx = dataclasses.replace(
             tool_ctx, notes=list(tool_ctx.notes), evidence=[],
             sources=[],
-            allow_review_submission=(loop == 'review' and tool_ctx.phase == 'review'),
+            allow_review_submission=(
+                loop == 'review' and tool_ctx.phase == 'review'),
             completion_mode=(
                 'submit' if loop in {'oracle', 'impl', 'correction'}
                 else tool_ctx.completion_mode)

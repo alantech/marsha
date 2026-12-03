@@ -260,7 +260,8 @@ async def adjudicate_rejected_finding(
             label='diff:spec-adjudicator', reasoning_effort='high')
         raw = cast(str, await mapper.run(request))
     except Exception as error:
-        log(f'diff: spec adjudicator unavailable; keeping the finding open: {error}')
+        log(
+            f'diff: spec adjudicator unavailable; keeping the finding open: {error}')
         return 'mandate', 'the spec adjudicator could not run, so the finding was kept open'
     for line in (raw or '').splitlines():
         m = _ADJUDICATOR_VERDICT_RE.match(line)

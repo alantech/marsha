@@ -174,7 +174,8 @@ class StageStats:
                 ms = self.models[r.model] = ModelStats(r.model, 0, 0, 0, 0, 0)
             cached, cache_write = usage_cache_slices(usage)
             ms.input_tokens += usage.prompt_tokens
-            ms.input_cost += input_cost(r.model, usage.prompt_tokens, cached, cache_write)
+            ms.input_cost += input_cost(r.model,
+                                        usage.prompt_tokens, cached, cache_write)
             ms.output_tokens += usage.completion_tokens
             ms.output_cost += completion_cost(r.model, usage.completion_tokens,
                                               usage.prompt_tokens)

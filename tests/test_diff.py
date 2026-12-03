@@ -1154,7 +1154,8 @@ def test_review_loop_rejects_reach_review_history_and_settle() -> None:
 
 
 def test_review_loop_defended_rejection_stays_open_and_reopens_todo() -> None:
-    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+    from marsha.diff_validation import (ValidationCheck, ValidationMetaResult,
+                                        finding_id)
 
     finding: Finding = {
         'name': 'Rosa', 'label': 'A1', 'severity': 'MAJOR',
@@ -1194,7 +1195,7 @@ def test_review_loop_defended_rejection_stays_open_and_reopens_todo() -> None:
     # is not clean, and the reopened item keeps the implementor's prior rejection visible.
     assert not clean
     assert len(remaining) == 1
-    assert diff.finding_id(remaining[0]) == 'Rosa-A1'
+    assert finding_id(remaining[0]) == 'Rosa-A1'
     assert panel.await_count == 2
     assert panel.await_args_list[1].kwargs['review_history'] == [
         ([finding], {'Rosa-A1': 'the spec requires this behavior'})]

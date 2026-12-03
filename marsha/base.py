@@ -46,9 +46,11 @@ def _positive_price(value: str) -> float:
     try:
         price = float(value)
     except ValueError as e:
-        raise argparse.ArgumentTypeError('must be a positive finite dollar amount') from e
+        raise argparse.ArgumentTypeError(
+            'must be a positive finite dollar amount') from e
     if not math.isfinite(price) or price <= 0:
-        raise argparse.ArgumentTypeError('must be a positive finite dollar amount')
+        raise argparse.ArgumentTypeError(
+            'must be a positive finite dollar amount')
     return price
 
 
@@ -455,7 +457,8 @@ def _setup_runtime(args: Any, require_toolchain: bool = True) -> None:
     set_cli_impl_model(getattr(args, 'impl_model', None))
     set_cli_review_model(getattr(args, 'review_model', None))
     set_cli_impl_reasoning_effort(getattr(args, 'impl_reasoning_effort', None))
-    set_cli_review_reasoning_effort(getattr(args, 'review_reasoning_effort', None))
+    set_cli_review_reasoning_effort(
+        getattr(args, 'review_reasoning_effort', None))
     client = create_client(args.api_base)
     set_client(client)
     # On a local/OpenAI-compatible server the requested model name is ignored

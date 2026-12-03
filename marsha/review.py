@@ -649,7 +649,8 @@ findings, do not restate agreement, and write no prose outside those lines.
 '''
 
 # One line of the critic's report: "[Name-Label] - <one sentence>".
-_CRITIC_REFUTATION_RE = re.compile(r'^\s*\[([A-Za-z]+-[A-Za-z]+\d*)\]\s*-\s*(.+?)\s*$')
+_CRITIC_REFUTATION_RE = re.compile(
+    r'^\s*\[([A-Za-z]+-[A-Za-z]+\d*)\]\s*-\s*(.+?)\s*$')
 
 
 def parse_refutations(text: str) -> dict[str, str]:

@@ -1978,7 +1978,8 @@ async def read_file_range(args: list[str], ctx: ToolContext | None = None) -> st
         if section.startswith('Contents of '):
             sections.append(section)
         else:
-            shown = path if len(path) <= 200 else path[:197] + '…[path truncated]'
+            shown = path if len(
+                path) <= 200 else path[:197] + '…[path truncated]'
             errors.append(f'[{shown}]: {section}')
     if not sections:
         return ('error: ' + '; '.join(
@@ -2763,7 +2764,8 @@ def format_todo_list(ctx: ToolContext) -> str:
         else:
             lines.append(f'[{status}] {item.id}. ({item.source}) {item.text}')
     pending = sum(not item.completed for item in ctx.todo_items)
-    lines.append(f'{pending} pending; {len(ctx.todo_items) - pending} completed.')
+    lines.append(
+        f'{pending} pending; {len(ctx.todo_items) - pending} completed.')
     return '\n'.join(lines)
 
 
@@ -2802,7 +2804,8 @@ async def todo_tool(args: list[str], ctx: ToolContext | None = None) -> str:
                         'assigns rows with --todos <ids> in the fork command')
             unassigned = [i for i in item_ids if i not in ctx.todo_assignments]
             if unassigned:
-                assigned = ', '.join(str(rid) for rid in sorted(ctx.todo_assignments))
+                assigned = ', '.join(str(rid)
+                                     for rid in sorted(ctx.todo_assignments))
                 if len(unassigned) == 1:
                     return (f'error: todo {unassigned[0]} is not assigned to this fork; '
                             f'your assigned rows are: {assigned}')
@@ -2816,10 +2819,12 @@ async def todo_tool(args: list[str], ctx: ToolContext | None = None) -> str:
                 return f'error: no todo item has id {missing[0]}.'
             return ('error: no todo item has ids '
                     f'{", ".join(str(i) for i in missing)}.')
-        completed = [entry for entry in ctx.todo_items if entry.id in set(item_ids)]
+        completed = [
+            entry for entry in ctx.todo_items if entry.id in set(item_ids)]
         for entry in completed:
             entry.completed = True
-        lines = [f'completed todo {entry.id}: {entry.text}' for entry in completed]
+        lines = [
+            f'completed todo {entry.id}: {entry.text}' for entry in completed]
         return '\n'.join(lines) + '\n' + format_todo_list(ctx)
     if operation == 'reject':
         if ctx.phase == 'fork':
@@ -2851,13 +2856,15 @@ async def todo_tool(args: list[str], ctx: ToolContext | None = None) -> str:
                     '`$ todo reject 1 2 "the locked spec requires this behavior"`.')
         # All-or-nothing: every id must exist and be rejectable before any row changes.
         for item_id in reject_ids:
-            existing = next((e for e in ctx.todo_items if e.id == item_id), None)
+            existing = next(
+                (e for e in ctx.todo_items if e.id == item_id), None)
             if existing is None:
                 return f'error: no todo item has id {item_id}.'
             if existing.source == 'implementor':
                 return (f'error: todo {item_id} is your own task; complete it instead '
                         'of rejecting it')
-        rejected = [reject_todo_item(ctx, item_id, reason) for item_id in reject_ids]
+        rejected = [reject_todo_item(ctx, item_id, reason)
+                    for item_id in reject_ids]
         lines = [f'rejected todo {item.id}: {item.text}' for item in rejected]
         return '\n'.join(lines) + '\n' + format_todo_list(ctx)
     return 'error: todo operation must be `add`, `complete`, or `reject`.'
@@ -2982,7 +2989,8 @@ async def review_request_tool(args: list[str], ctx: ToolContext | None = None) -
         return f'NO FINDINGS ({focus} review: no issues found)'
     for finding in findings:
         key = f"{finding.get('name', name)}-{finding.get('label', '?')}"
-        add_todo_item(ctx, _finding_todo_text(finding), source='review', key=key)
+        add_todo_item(ctx, _finding_todo_text(
+            finding), source='review', key=key)
     return (f'{focus} review findings:\n' + format_findings(findings)
             + '\n\n' + format_todo_list(ctx))
 
@@ -3244,7 +3252,7 @@ def _join_transcript(messages: list[dict[str, str]]) -> list[dict[str, str]]:
             if name not in WRITE_TOOLS and len(body) > FORK_JOIN_RESULT_LIMIT:
                 body = (body[:FORK_JOIN_RESULT_LIMIT]
                         + f'\n…[{len(body) - FORK_JOIN_RESULT_LIMIT} chars truncated in the '
-                          'join; re-read the source if you need it]…')
+                        'join; re-read the source if you need it]…')
             kept.append(f'[tool:{name}]\n{body}\n[/tool:{name}]')
         joined.append({'role': 'user', 'content': '\n\n'.join(kept)})
     return joined
@@ -3367,7 +3375,8 @@ async def fork_tool(args: list[str],
         'the parent must check. Do not include file contents in the report.')
     # Seed the fork's conversation with the parent's transcript up to the fork point. Copy the
     # message dicts: compaction inside the fork must not mutate the parent's messages.
-    prefix = [dict(m) for m in (ctx.current_messages or [])[:ctx.current_fork_point]]
+    prefix = [dict(m) for m in (ctx.current_messages or [])
+              [:ctx.current_fork_point]]
     sub_history = prefix
     # The seeded transcript is a byte-identical prefix for every fork in this batch (same
     # fork point, same system prompt; only the instruction differs), so the provider's
@@ -3379,7 +3388,8 @@ async def fork_tool(args: list[str],
                         reasoning_effort='high', cache_stable_prefix=len(sub_history))
     # The batch's share of the implementor's round budget: N forks divvy the budget N ways
     # (a directly-called fork is a batch of one and gets the whole budget).
-    fork_max_rounds = max(1, IMPL_MAX_TOOL_ROUNDS // max(ctx.fork_batch_size, 1))
+    fork_max_rounds = max(1, IMPL_MAX_TOOL_ROUNDS //
+                          max(ctx.fork_batch_size, 1))
     try:
         report = await run_with_tools(
             mapper, instruction, sub_ctx, max_rounds=fork_max_rounds,
@@ -3845,16 +3855,16 @@ def tool_instructions(ctx: ToolContext | None = None, *, interactive: bool = Fal
     if not interactive:
         if submit_review:
             lines.insert(-1,
-                          '$ submit-review ⟪⟪⟪<final findings report>⟫⟫⟫ — terminal for a report '
-                          'with findings. $ no-findings — terminal for a clean review. Each must '
-                          'be the only command in its response.')
+                         '$ submit-review ⟪⟪⟪<final findings report>⟫⟫⟫ — terminal for a report '
+                         'with findings. $ no-findings — terminal for a clean review. Each must '
+                         'be the only command in its response.')
         elif ctx.completion_mode == 'submit':
             lines.insert(-1,
-                          '$ submit ⟪⟪⟪<result>⟫⟫⟫ — terminal for this stage; it must be the only '
-                          'command in its response.')
+                         '$ submit ⟪⟪⟪<result>⟫⟫⟫ — terminal for this stage; it must be the only '
+                         'command in its response.')
         else:
             lines.insert(-1,
-                          '$ finished — signals that you are done; it must be the only command in its response.')
+                         '$ finished — signals that you are done; it must be the only command in its response.')
     return '\n'.join(lines) + '\n'
 
 
@@ -4262,7 +4272,8 @@ async def _maybe_compact_tool_history(messages: list[dict[str, str]], mapper: _M
     prior = ctx.compact_summary or '(none — this is the first compaction)'
     state = ''
     if is_impl:
-        known_files = '\n'.join(f'- {path}' for path in ctx.written_files) or '(none recorded)'
+        known_files = '\n'.join(
+            f'- {path}' for path in ctx.written_files) or '(none recorded)'
         state = (
             '\n\n# Current persistent checklist (authoritative; preserve pending IDs)\n'
             + wrap_untrusted('historian-checklist', format_todo_list(ctx))
@@ -4680,7 +4691,8 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             log(f'tools: empty/interrupted review response; retry '
                 f'{transient_review_retries}/{MAX_TRANSIENT_REVIEW_RETRIES}')
             messages.extend([
-                {'role': 'assistant', 'content': text if isinstance(text, str) else ''},
+                {'role': 'assistant', 'content': text if isinstance(
+                    text, str) else ''},
                 {'role': 'user', 'content': retry_message},
             ])
             continue
@@ -4693,7 +4705,8 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             normalized = _strip_trailing_garbage(text)
             if normalized != text:
                 if debug:
-                    debug_print('[tools] dropped trailing text after the command (salvaged)')
+                    debug_print(
+                        '[tools] dropped trailing text after the command (salvaged)')
                 log('tools: dropped trailing text after the command (salvaged)')
                 text = normalized
         pending_cmds = extract_pending_commands(text)

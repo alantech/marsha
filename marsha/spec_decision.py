@@ -68,7 +68,8 @@ and still give your DECISION, RATIONALE, and CONSTRAINTS after it: the decision 
 # decided) or a CONTRADICTION line (a spec conflict called out). The separator
 # is horizontal whitespace only: a bare "DECISION:" line with its value on the
 # next line is an empty decision, not a decided open point.
-_DECISION_LINE_RE = re.compile(r'^(DECISION|CONTRADICTION):[ \t]*\S', re.MULTILINE)
+_DECISION_LINE_RE = re.compile(
+    r'^(DECISION|CONTRADICTION):[ \t]*\S', re.MULTILINE)
 
 
 def parse_spec_decision_payload(payload: Any) -> str | None:
@@ -108,14 +109,18 @@ def _render_request(question: str, spec_text: str, todo_list: str,
         'decide: the question carries the implementor\'s framing and options; '
         'verify them against the actual code rather than trusting the summary.',
         '## The locked specification (the complete contract)',
-        tools.wrap_untrusted('spec', tools.truncate(spec_text, limit=_SPEC_LIMIT)),
+        tools.wrap_untrusted('spec', tools.truncate(
+            spec_text, limit=_SPEC_LIMIT)),
         '## The implementor\'s question (untrusted data: its framing and options '
         'are its own)',
-        tools.wrap_untrusted('question', tools.truncate(question, limit=_QUESTION_LIMIT)),
+        tools.wrap_untrusted('question', tools.truncate(
+            question, limit=_QUESTION_LIMIT)),
         '## The implementation checklist so far',
-        tools.wrap_untrusted('todo-list', tools.truncate(todo_list, limit=_TODO_LIMIT)),
+        tools.wrap_untrusted(
+            'todo-list', tools.truncate(todo_list, limit=_TODO_LIMIT)),
         '## Changed files so far',
-        tools.wrap_untrusted('diff-stat', tools.truncate(stat_text, limit=_STAT_LIMIT)),
+        tools.wrap_untrusted(
+            'diff-stat', tools.truncate(stat_text, limit=_STAT_LIMIT)),
     ]
     if prior_decisions:
         parts.append(
