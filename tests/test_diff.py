@@ -9,6 +9,7 @@ commit gate, and the exit codes.
 """
 import asyncio
 import contextlib
+import json
 import os
 import shlex
 import subprocess
@@ -20,6 +21,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from marsha import diff
+from marsha import review
 from marsha import tools
 from marsha.findings import Finding
 from marsha.refine import ChatResult, SpecSource
@@ -27,7 +29,7 @@ from marsha.refine import ChatResult, SpecSource
 
 def _args(**kw: Any) -> Any:
     base = dict(source=None, issue=None, linear=None, review_cycles=5,
-                max_tool_failure=10, safe=False, target='python',
+                max_tool_failure=10, safe=False, no_pr=False, target='python',
                 target_version=None, debug=False, trace=False,
                 trace_full=False, model=None, provider=None, api_base=None)
     base.update(kw)
@@ -1408,7 +1410,7 @@ def test_run_diff_retries_protocol_dead_implementor_from_tree(
             patch.object(diff, '_review_gate', new=_clean_review):
         with _chdir(p):
             rc = asyncio.run(diff.run_diff(
-                _args(source=_spec_path(p), review_cycles=1),
+                _args(source=_spec_path(p), review_cycles=1, no_pr=True),
                 read_line=lambda: 'y'))
     assert rc == 0
     assert len(requests) == 2
@@ -1523,7 +1525,8 @@ def test_run_diff_summaries_use_canonical_issue_spec(tmp_path: Any) -> None:
             patch.object(diff, '_commit', new=commit), \
             patch.object(diff, '_propose_and_maybe_refine', new=proposal):
         with _chdir(p):
-            result = asyncio.run(diff.run_diff(_args(issue='7', review_cycles=0)))
+            result = asyncio.run(
+                diff.run_diff(_args(issue='7', review_cycles=0, no_pr=True)))
 
     assert result == 0
     assert captured['proposal_spec'] == 'T\nBody'
@@ -1958,7 +1961,7 @@ def test_run_diff_normal_commits_and_accepts(tmp_path: Any, capsys: Any) -> None
          patch.object(diff, '_review_gate', new=_clean_review):
         with _chdir(p):
             rc = asyncio.run(
-                diff.run_diff(_args(source=_spec_path(p)),
+                diff.run_diff(_args(source=_spec_path(p), no_pr=True),
                               read_line=lambda: next(answers)))
     assert rc == 0
     out = capsys.readouterr().out
@@ -1984,7 +1987,7 @@ def test_zero_review_cycles_still_runs_validation(tmp_path: Any, capsys: Any) ->
          patch.object(diff, '_review_gate', new=_assert_not_called):
         with _chdir(p):
             rc = asyncio.run(diff.run_diff(
-                _args(source=_spec_path(p), review_cycles=0),
+                _args(source=_spec_path(p), review_cycles=0, no_pr=True),
                 read_line=lambda: next(answers)))
     assert rc == 0
     validation.assert_awaited_once()
@@ -2020,7 +2023,7 @@ def test_zero_review_cycles_still_validates_before_commit(tmp_path: Any, capsys:
          patch.object(diff, '_review_gate', new=_assert_not_called):
         with _chdir(p):
             rc = asyncio.run(diff.run_diff(
-                _args(source=_spec_path(p), review_cycles=0),
+                _args(source=_spec_path(p), review_cycles=0, no_pr=True),
                 read_line=lambda: next(answers)))
     assert rc == 0
     output = capsys.readouterr().out
@@ -2479,3 +2482,365 @@ def test_review_loop_rejections_survive_finished_clear_into_history_and_adjudica
     assert adjudicate.await_args.args[1] == finding
     assert adjudicate.await_args.args[2] == reason
     assert adjudicate.await_args.args[3] == re_raised
+
+
+# --- automatic PR + CI feedback loop (default mode) ------------------------
+
+
+def _no_prompt() -> str:
+    raise AssertionError('automatic PR mode must not prompt interactively')
+
+
+def _ci_spawn(real_spawn: Any, gh_result: Any = None,
+              gh_error: Exception | None = None) -> Any:
+    # An asyncio.create_subprocess_exec stand-in: `gh` gets a scripted process
+    # (or raises), everything else (git) runs for real.
+    async def spawn(*args: Any, **kwargs: Any) -> Any:
+        if args and args[0] == 'gh':
+            if gh_error is not None:
+                raise gh_error
+            return gh_result
+        return await real_spawn(*args, **kwargs)
+    return spawn
+
+
+def _ci_push_git(push_calls: list[tuple[str, ...]]) -> Any:
+    # The real git helper with only the push/remote calls intercepted (they
+    # would fail in a throwaway repo with no origin).
+    async def fake_git(*args: str, **kwargs: Any) -> Any:
+        if args and args[0] == 'push':
+            push_calls.append(args)
+            return (0, '', '')
+        if args and args[0] == 'remote':
+            return (0, 'origin', '')
+        return await review._git(*args, **kwargs)
+    return fake_git
+
+
+def _fast_ci(real_ci: Any, sleeps: list[float]) -> Any:
+    # The CI loop with an injected no-op clock/sleep so no test waits a minute.
+    async def fast_ci(*args: Any, **kwargs: Any) -> Any:
+        async def fast_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+        kwargs['sleep_fn'] = fast_sleep
+        kwargs['now_fn'] = lambda: 0.0
+        return await real_ci(*args, **kwargs)
+    return fast_ci
+
+
+def test_run_diff_auto_pr_happy_path(tmp_path: Any, capsys: Any) -> None:
+    # Default (no --no-pr): the branch is pushed, the PR is created, CI is
+    # polled, and a green result exits 0 pointing at the PR, without any
+    # interactive prompt.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/42'
+    push_calls: list[tuple[str, ...]] = []
+    run_list_calls = {'n': 0}
+    prompts = {'n': 0}
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        assert args[:2] == ('run', 'list')
+        run_list_calls['n'] += 1
+        head = _git_out(p, 'rev-parse', 'HEAD')
+        if run_list_calls['n'] == 1:
+            runs = [{'databaseId': 1, 'displayName': 'Lint', 'headSha': head,
+                     'status': 'in_progress', 'conclusion': None}]
+        else:
+            runs = [{'databaseId': 2, 'displayName': 'Lint', 'headSha': head,
+                     'status': 'completed', 'conclusion': 'success'}]
+        return (0, json.dumps(runs), '')
+
+    def prompt_counter() -> str:
+        prompts['n'] += 1
+        return _no_prompt()
+
+    sleeps: list[float] = []
+    real_spawn = asyncio.create_subprocess_exec
+    real_ci = diff._create_pr_and_wait_ci
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+         patch.object(diff, '_run_implementor', new=_impl_creates_file), \
+         patch.object(diff, '_review_gate', new=_clean_review), \
+         patch.object(diff, '_git', new=_ci_push_git(push_calls)), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))), \
+         patch.object(diff, '_create_pr_and_wait_ci', new=_fast_ci(real_ci, sleeps)):
+        with _chdir(p):
+            rc = asyncio.run(
+                diff.run_diff(_args(source=_spec_path(p), review_cycles=1),
+                              read_line=prompt_counter))
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert f'PR: {url}' in out  # the final summary points at the PR
+    assert 'Created pull request: ' + url in out
+    assert 'Proposed PR title' not in out  # not the interactive proposal
+    assert prompts['n'] == 0  # no interactive read_line prompt occurred
+    assert push_calls == [('push', '-u', 'origin', 'marsha/spec')]
+    assert sleeps == [diff.CI_POLL_SECONDS]  # one interval between the two polls
+
+
+def test_run_diff_ci_failure_triggers_fix_round(tmp_path: Any, capsys: Any) -> None:
+    # A failed CI run for the latest commit is fed back to the implementor as
+    # a fix round (the request carries the ci-failure log block), the fix is
+    # committed with a ci-fix title and pushed, and the next green poll exits
+    # 0.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/43'
+    push_calls: list[tuple[str, ...]] = []
+    requests: list[str] = []
+    log_view_calls: list[Any] = []
+    run_list_calls = {'n': 0}
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        if args[:2] == ('run', 'list'):
+            run_list_calls['n'] += 1
+            head = _git_out(p, 'rev-parse', 'HEAD')
+            if run_list_calls['n'] == 1:
+                runs = [
+                    {'databaseId': 11, 'displayName': 'Lint', 'headSha': head,
+                     'status': 'completed', 'conclusion': 'failure'},
+                    {'databaseId': 12, 'displayName': 'Unit', 'headSha': head,
+                     'status': 'completed', 'conclusion': 'success'},
+                ]
+            else:
+                runs = [
+                    {'databaseId': 21, 'displayName': 'Lint', 'headSha': head,
+                     'status': 'completed', 'conclusion': 'success'},
+                    {'databaseId': 22, 'displayName': 'Unit', 'headSha': head,
+                     'status': 'completed', 'conclusion': 'skipped'},
+                ]
+            return (0, json.dumps(runs), '')
+        if args[:2] == ('run', 'view'):
+            log_view_calls.append(args)
+            return (0, 'FAIL tests/test_x.py::test_y\nAssertionError: boom\n', '')
+        raise AssertionError(f'unexpected gh call: {args}')
+
+    async def implementor(ctx: tools.ToolContext, request: str, *a: Any,
+                          **k: Any) -> str:
+        requests.append(request)
+        with open(os.path.join(p, 'impl.txt'), 'a') as f:
+            f.write('x\n')
+        _complete_test_todos(ctx)
+        return 'done'
+
+    sleeps: list[float] = []
+    real_spawn = asyncio.create_subprocess_exec
+    real_ci = diff._create_pr_and_wait_ci
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+         patch.object(diff, '_run_implementor', new=implementor), \
+         patch.object(diff, '_review_gate', new=_clean_review), \
+         patch.object(diff, '_git', new=_ci_push_git(push_calls)), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))), \
+         patch.object(diff, '_create_pr_and_wait_ci', new=_fast_ci(real_ci, sleeps)):
+        with _chdir(p):
+            rc = asyncio.run(
+                diff.run_diff(_args(source=_spec_path(p), review_cycles=1),
+                              read_line=_no_prompt))
+
+    assert rc == 0
+    # The failing run's log was fetched and fed back to the implementor.
+    assert log_view_calls == [('run', 'view', '11', '--log-failure')]
+    assert len(requests) == 2  # the initial implementation + the one fix round
+    fix_request = requests[1]
+    assert 'CI on the pushed branch' in fix_request
+    assert 'marsha/spec' in fix_request
+    assert '[tool:ci-failure]' in fix_request  # the untrusted log block
+    assert 'AssertionError: boom' in fix_request  # the log tail is in the request
+    assert 'Lint' in fix_request  # the failing job is named
+    # The fix was committed under a ci-fix title and pushed (a second push).
+    assert _git_out(p, 'log', '-1', '--pretty=%s').startswith('ci-fix: Lint')
+    assert push_calls == [('push', '-u', 'origin', 'marsha/spec'), ('push',)]
+    assert f'PR: {url}' in capsys.readouterr().out
+
+
+def test_run_diff_ci_fix_rounds_capped(tmp_path: Any, capsys: Any) -> None:
+    # CI keeps failing: exactly CI_FIX_MAX_ROUNDS fix rounds run, then the run
+    # exits 1 with the PR URL printed.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/44'
+    push_calls: list[tuple[str, ...]] = []
+    requests: list[str] = []
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        if args[:2] == ('run', 'list'):
+            head = _git_out(p, 'rev-parse', 'HEAD')
+            runs = [{'databaseId': 31, 'displayName': 'Lint', 'headSha': head,
+                     'status': 'completed', 'conclusion': 'failure'}]
+            return (0, json.dumps(runs), '')
+        if args[:2] == ('run', 'view'):
+            return (0, 'AssertionError: still broken\n', '')
+        raise AssertionError(f'unexpected gh call: {args}')
+
+    async def implementor(ctx: tools.ToolContext, request: str, *a: Any,
+                          **k: Any) -> str:
+        requests.append(request)
+        with open(os.path.join(p, 'impl.txt'), 'a') as f:
+            f.write('x\n')
+        _complete_test_todos(ctx)
+        return 'done'
+
+    sleeps: list[float] = []
+    real_spawn = asyncio.create_subprocess_exec
+    real_ci = diff._create_pr_and_wait_ci
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+         patch.object(diff, '_run_implementor', new=implementor), \
+         patch.object(diff, '_review_gate', new=_clean_review), \
+         patch.object(diff, '_git', new=_ci_push_git(push_calls)), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))), \
+         patch.object(diff, '_create_pr_and_wait_ci', new=_fast_ci(real_ci, sleeps)):
+        with _chdir(p):
+            rc = asyncio.run(
+                diff.run_diff(_args(source=_spec_path(p), review_cycles=1),
+                              read_line=_no_prompt))
+
+    assert rc == 1
+    fix_requests = [r for r in requests if '[tool:ci-failure]' in r]
+    assert len(fix_requests) == diff.CI_FIX_MAX_ROUNDS
+    assert url in capsys.readouterr().out  # the failing jobs + PR URL were printed
+    # 1 initial + 1 implementation + one commit per fix round.
+    assert len(_git_out(p, 'log', '--oneline').splitlines()) == \
+        2 + diff.CI_FIX_MAX_ROUNDS
+    assert len(push_calls) == 1 + diff.CI_FIX_MAX_ROUNDS
+
+
+def test_run_diff_auto_pr_degrades_when_gh_missing(tmp_path: Any, capsys: Any) -> None:
+    # gh is missing: the run degrades gracefully — the full proposal and the
+    # manual commands are printed, and the run exits 0 with the work committed
+    # locally (the push itself already succeeded).
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    push_calls: list[tuple[str, ...]] = []
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError('no CI polling after a graceful degrade')
+
+    real_spawn = asyncio.create_subprocess_exec
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+         patch.object(diff, '_run_implementor', new=_impl_creates_file), \
+         patch.object(diff, '_review_gate', new=_clean_review), \
+         patch.object(diff, '_git', new=_ci_push_git(push_calls)), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, gh_error=FileNotFoundError('gh'))):
+        with _chdir(p):
+            rc = asyncio.run(
+                diff.run_diff(_args(source=_spec_path(p), review_cycles=1),
+                              read_line=_no_prompt))
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert 'no pull request was created' in out
+    assert 'PR title:' in out
+    assert '## Validation' in out  # the full proposal body was printed
+    assert 'git push -u origin marsha/spec' in out  # the manual instructions
+    assert 'gh pr create --base main --head marsha/spec' in out
+    assert 'PR: ' not in out  # the summary has no PR line
+    assert push_calls == [('push', '-u', 'origin', 'marsha/spec')]
+    # The work is committed locally.
+    assert len(_git_out(p, 'log', '--oneline').splitlines()) == 2
+
+
+def test_ci_polling_no_runs_stalls_to_success(tmp_path: Any, capsys: Any) -> None:
+    # No CI runs ever appear for the branch: after CI_NO_RUNS_STALL_SECONDS the
+    # polling stops (nothing to wait for) and the result is green with the PR
+    # URL. Driven directly with an injectable clock and a no-op sleep.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/45'
+    clock = {'n': 0}
+
+    def now() -> float:
+        # The first two reads (pushed_at, first stall check) are at t=0; the
+        # second stall check has advanced past the stall window.
+        clock['n'] += 1
+        return 0.0 if clock['n'] <= 2 else 700.0
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        assert args[:2] == ('run', 'list')
+        return (0, '[]', '')
+
+    sleeps: list[float] = []
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def fast_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    with patch.object(diff, '_git', new=_ci_push_git([])), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))):
+        code, pr_url = asyncio.run(
+            diff._create_pr_and_wait_ci(
+                p, 'marsha/spec', 'main', 'Implement X', 'body text',
+                tools.ToolContext(phase='implement'), 'test-model', 'pytest -q',
+                'spec', 'clean', 10, False, [],
+                sleep_fn=fast_sleep, now_fn=now))
+
+    assert code == 0
+    assert pr_url == url
+    out = capsys.readouterr().out
+    assert 'no CI runs detected on this branch' in out
+    assert sleeps == [diff.CI_POLL_SECONDS]  # one wait before the stall gave up
+
+
+def test_run_diff_no_pr_makes_no_push_or_gh_calls(tmp_path: Any, capsys: Any) -> None:
+    # --no-pr keeps the interactive proposal: no push, no gh, no PR, no CI
+    # polling.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+
+    real_git = review._git
+
+    async def fake_git(*args: str, **kwargs: Any) -> Any:
+        if args and args[0] in ('push', 'remote'):
+            raise AssertionError(f'git {args[0]} in --no-pr mode')
+        return await real_git(*args, **kwargs)
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f'gh {args} in --no-pr mode')
+
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def spawn(*args: Any, **kwargs: Any) -> Any:
+        if args and args[0] == 'gh':
+            raise AssertionError('gh spawned in --no-pr mode')
+        return await real_spawn(*args, **kwargs)
+
+    answers = iter(['y'])
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+         patch.object(diff, '_run_implementor', new=_impl_creates_file), \
+         patch.object(diff, '_review_gate', new=_clean_review), \
+         patch.object(diff, '_git', new=fake_git), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec', new=spawn):
+        with _chdir(p):
+            rc = asyncio.run(
+                diff.run_diff(
+                    _args(source=_spec_path(p), review_cycles=1, no_pr=True),
+                    read_line=lambda: next(answers)))
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert 'Proposed PR title' in out and 'Accepted' in out
+    assert 'PR: ' not in out

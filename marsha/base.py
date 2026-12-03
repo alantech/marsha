@@ -263,6 +263,13 @@ diff_parser.add_argument('--safe', action='store_true',
                          'destructive git operations, and no automatic commit (a '
                          'successful run leaves its edits uncommitted and skips the PR '
                          'proposal).')
+diff_parser.add_argument('--no-pr', action='store_true',
+                         help='Keep the interactive PR proposal (accept/reject and the '
+                         'refine loop) and do nothing else with the PR: no push, no PR '
+                         'creation, no CI watching. Default (flag absent): after a clean '
+                         'review gate the branch is pushed, the PR is created '
+                         'automatically, and the branch CI is polled, with failed runs '
+                         'fed back as bounded fix rounds until green.')
 diff_parser.add_argument('--target', default='python',
                          help='Target language (for runtime setup; the implementation follows '
                          'the repository\'s own conventions). Default: python.')
@@ -343,7 +350,8 @@ def print_help(topic: str | None) -> None:
         '  diff      Implement a design-locked spec (.mrsh, GitHub issue, or Linear\n'
         '            ticket) in the current Git repository, with a validation and a\n'
         '            review gate before committing. Example: marsha diff spec.mrsh\n'
-        '            Key flags: --issue, --linear, --review-cycles, --safe, --max-price.\n'
+        '            Key flags: --issue, --linear, --review-cycles, --safe, --no-pr,\n'
+        '            --max-price.\n'
         '\n'
         '  help      Show this overview, or detailed help for a subcommand.\n'
         '            Example: marsha help compile\n'

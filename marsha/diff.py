@@ -4,21 +4,29 @@ It combines the design gate from `marsha refine --check` (reusing that command's
 resolution and analysis functions, not a subprocess), repository-aware implementation (an
 implementor agent that reads and edits the working tree and runs the project's validation),
 and a review gate over the implementation's working-tree changes before committing. A clean
-working tree is required, a fresh `marsha/<slug>` branch is created (never pushed), and a commit
-is made only after validation and the review gate pass. `--safe` disables the network, dependency
-installation, and automatic commits (a successful safe run leaves its edits uncommitted). See
-issue #219 for the full contract.
+working tree is required and a fresh `marsha/<slug>` branch is created. In normal mode a commit
+is made only after validation and the review gate pass, then the branch is pushed and the pull
+request is created automatically; the branch's CI runs are polled, and a failed run's job logs
+are fed back to the implementor as a new round of diff work (a fix commit pushed to the same
+branch) until all runs for the latest commit succeed, up to a fix-round cap. `--no-pr` keeps
+the previous behavior instead: an interactive PR proposal (accept/reject and the refine loop)
+with no push and no PR. `--safe` is unchanged: it disables the network, dependency installation,
+and automatic commits (a successful safe run leaves its edits uncommitted). See issue #219 for
+the full contract.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Awaitable
 from collections import Counter
 from typing import Any, Callable, cast
 
@@ -44,9 +52,9 @@ from marsha.personas import (
 from marsha.refine import (ISSUE_COMMENTS_MARKER, SpecSource, _apply, _read_line,
                            _repo_gate, _resolve_window, _source_fields,
                            load_spec_with_fields, resolve_source, run_refine_chat)
-from marsha.review import (REVIEW_CONTEXT_LIMIT, REVIEW_REASONING_EFFORT, REVIEW_SEED, _git,
-                           _review_pass, build_review_message, default_branch, evidence_gate,
-                           working_tree_clean, working_tree_diff_stat)
+from marsha.review import (REVIEW_CONTEXT_LIMIT, REVIEW_REASONING_EFFORT, REVIEW_SEED, _gh,
+                           _git, _review_pass, build_review_message, default_branch,
+                           evidence_gate, working_tree_clean, working_tree_diff_stat)
 from marsha.spec_check import analyze_spec
 from marsha.spec_decision import format_spec_decisions
 from marsha.utils import run_subprocess
@@ -78,6 +86,17 @@ DIFF_SOURCE_LIMIT = 48_000
 # validation command.
 VALIDATION_TIMEOUT = 600
 VALIDATION_OUTPUT_TAIL_BYTES = 16_000
+# --- automatic PR + CI feedback loop (normal mode, after the commit) --------
+# How often the branch's CI runs are re-checked while waiting for the latest commit.
+CI_POLL_SECONDS = 60
+# How long to keep polling a branch that has no CI runs before treating it as
+# "nothing to wait for" (some repositories simply have no CI configured).
+CI_NO_RUNS_STALL_SECONDS = 600
+# How many CI-failure fix rounds the harness attempts before giving up.
+CI_FIX_MAX_ROUNDS = 5
+# How much of the combined failing-job logs is handed to the implementor (the tail:
+# the errors are at the end of a log).
+CI_FAILURE_LOG_LIMIT = 24_000
 _VALIDATION_MAKE_TARGETS = frozenset({
     'test', 'tests', 'check', 'lint', 'typecheck', 'mypy', 'clippy',
     'fmt-check', 'format-check',
@@ -1687,9 +1706,10 @@ async def _run_review_loop(
 # --- reporting ----------------------------------------------------------
 
 async def _report(cwd: str, base_ref: str, short: str, ticket_id: str | None, *,
-                  design: str, validation: str, review: str, commit: str) -> None:
+                  design: str, validation: str, review: str, commit: str,
+                  pr: str | None = None) -> None:
     # The human-readable summary: changed files plus the
-    # design/validation/review/commit results.
+    # design/validation/review/commit results (and the PR, when one was created).
     print('\n' + '=' * 64)
     print('marsha diff — summary')
     print('=' * 64)
@@ -1702,6 +1722,8 @@ async def _report(cwd: str, base_ref: str, short: str, ticket_id: str | None, *,
     print(f'Validation: {validation}')
     print(f'Review gate: {review}')
     print(f'Commit: {commit}')
+    if pr:
+        print(f'PR: {pr}')
     from marsha.stats import format_cost
     print(format_cost())
 
@@ -1865,6 +1887,249 @@ async def _propose_and_maybe_refine(
             return (0, commit_title, sha)
         commit_title, sha = follow_title, follow_sha
         # Present the updated proposal (loop back).
+
+
+# --- automatic PR + CI feedback loop (async) ------------------------------
+
+def _print_manual_pr(branch: str, base_name: str, title: str, body: str,
+                     reason: str) -> None:
+    # The graceful degrade when the PR cannot be created: the work is committed
+    # locally; the user opens the PR themselves. The full proposal is printed so
+    # nothing is lost, plus the two commands it takes.
+    print(f'\nNote: no pull request was created ({reason}). The work is committed '
+          f'locally on `{branch}`.')
+    print('\n' + '=' * 64)
+    print('PR title:\n  ' + title)
+    print('\nPR body:\n' + body)
+    print('=' * 64)
+    print('To open the PR yourself, run:')
+    print(f'  git push -u origin {branch}')
+    print(f'  gh pr create --base {base_name} --head {branch} '
+          '--title <title> --body-file <file>')
+
+
+def _ci_fix_request(branch: str, sha: str, combined_log: str,
+                    validation_cmd: str) -> str:
+    # A CI-failure fix round: the failing jobs' logs (untrusted) plus the round's
+    # contract. The tail is kept: the errors are at the end of a log.
+    tail = combined_log[-CI_FAILURE_LOG_LIMIT:]
+    return (
+        '## CI failure: fix the failing checks on the pushed branch\n'
+        f'CI on the pushed branch `{branch}` (commit {sha}) failed. The failing jobs '
+        'and their logs follow. Fix the code so the failing checks pass; keep the '
+        'change minimal and preserve the locked specification. The validation command '
+        f'`{validation_cmd}` must pass. End with `$ finished` when done.\n\n'
+        '# CI failure logs\n\n'
+        + tools.wrap_untrusted('ci-failure', tail))
+
+
+async def _ci_failure_logs(cwd: str, failed: list[dict[str, Any]]) -> str:
+    # The failing runs' failure logs, each under a per-job header (displayName +
+    # run id). The caller keeps the tail.
+    parts: list[str] = []
+    for run in failed:
+        run_id = str(run.get('databaseId', '?'))
+        name = str(run.get('displayName', '?'))
+        rc, out, _err = await _gh('run', 'view', run_id, '--log-failure', cwd=cwd,
+                                  timeout=300)
+        text = out.strip()
+        if rc != 0 or not text:
+            text = f'(log unavailable: gh run view {run_id} failed)'
+        parts.append(f'### {name} (run {run_id})\n{text}')
+    return '\n\n'.join(parts)
+
+
+async def _create_pr_and_wait_ci(
+        cwd: str, branch: str, base_name: str, pr_title: str, pr_body: str,
+        impl_ctx: tools.ToolContext, impl_model: str, validation_cmd: str,
+        spec_text: str, review_result: str, max_failures: int, debug: bool,
+        implementor_history: list[dict[str, str]],
+        impl_reasoning: str | None = None,
+        *,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        now_fn: Callable[[], float] = time.monotonic,
+) -> tuple[int, str | None]:
+    # Push the branch, create the pull request, and watch the branch's CI until
+    # all runs for the latest commit succeed. A failed run is fed back to the
+    # implementor as a bounded fix round (the fix is committed and pushed, and
+    # polling continues with the new HEAD). When the push or the PR cannot be
+    # made (no origin remote, push failure, gh missing or unauthenticated) the
+    # run degrades gracefully: the proposal and the manual commands are printed
+    # and (0, None) is returned — the run itself succeeded; the work is
+    # committed locally.
+    rc, out, _err = await _git('remote', cwd=cwd)
+    remotes = {line.strip() for line in out.splitlines() if line.strip()}
+    if rc != 0 or 'origin' not in remotes:
+        _print_manual_pr(branch, base_name, pr_title, pr_body,
+                         'the repository has no `origin` remote')
+        return (0, None)
+    rc, _o, err = await _git('push', '-u', 'origin', branch, cwd=cwd, timeout=300)
+    if rc != 0:
+        _print_manual_pr(branch, base_name, pr_title, pr_body,
+                         f'git push failed: {err.strip() or "unknown error"}')
+        return (0, None)
+    print(f'[diff] Pushed `{branch}` to origin.')
+    pushed_at = now_fn()
+    # Create the pull request: `gh pr create` as an argv list through
+    # run_subprocess; the PR URL is the last non-empty line of its output.
+    pr_url: str | None = None
+    reason = ''
+    body_path = ''
+    try:
+        with tempfile.NamedTemporaryFile(
+                'w', prefix='marsha-pr-body-', suffix='.md', delete=False,
+                encoding='utf-8') as f:
+            f.write(pr_body)
+            body_path = f.name
+        proc = await asyncio.create_subprocess_exec(
+            'gh', 'pr', 'create', '--base', base_name, '--head', branch,
+            '--title', pr_title, '--body-file', body_path, cwd=cwd,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out, err = await run_subprocess(proc, 120)
+        if proc.returncode == 0:
+            lines = [line.strip() for line in out.splitlines() if line.strip()]
+            pr_url = lines[-1] if lines else None
+            if pr_url is None:
+                reason = 'gh pr create succeeded but printed no URL'
+        else:
+            err_lines = [line for line in err.splitlines() if line.strip()]
+            reason = err_lines[-1][:300] if err_lines else 'gh pr create failed'
+    except FileNotFoundError:
+        reason = '`gh` is not installed or not on PATH'
+    except Exception as e:
+        reason = str(e)
+    finally:
+        if body_path:
+            try:
+                os.unlink(body_path)
+            except OSError:
+                pass
+    if pr_url is None:
+        _print_manual_pr(branch, base_name, pr_title, pr_body, reason)
+        return (0, None)
+    print(f'[diff] Created pull request: {pr_url}')
+    # Poll CI: wait for all runs of the latest commit to complete; a failed run
+    # becomes a bounded fix round.
+    fix_rounds = 0
+    try:
+        while True:
+            rc, head_out, _err = await _git('rev-parse', 'HEAD', cwd=cwd)
+            head = head_out.strip() if rc == 0 else ''
+            short = head[:7] or '(unknown)'
+            rc, out, _err = await _gh(
+                'run', 'list', '--branch', branch,
+                '--json', 'databaseId,displayName,headSha,status,conclusion',
+                '--limit', '200', cwd=cwd)
+            runs: list[dict[str, Any]] = []
+            if rc == 0 and out.strip():
+                try:
+                    parsed = json.loads(out)
+                    if isinstance(parsed, list):
+                        runs = [r for r in parsed
+                                if isinstance(r, dict) and r.get('headSha') == head]
+                except ValueError:
+                    runs = []
+            if not runs:
+                if now_fn() - pushed_at >= CI_NO_RUNS_STALL_SECONDS:
+                    print(f'[diff] CI: no CI runs detected on this branch after '
+                          f'{CI_NO_RUNS_STALL_SECONDS // 60} minutes; nothing to wait for.')
+                    return (0, pr_url)
+                print(f'[diff] CI: no runs yet for {short}; '
+                      f'checking again in {CI_POLL_SECONDS}s')
+                await sleep_fn(CI_POLL_SECONDS)
+                continue
+            done = [r for r in runs if r.get('status') == 'completed']
+            print(f'[diff] CI: {len(runs)} run(s) for {short}: '
+                  f'{len(done)} done, {len(runs) - len(done)} in progress')
+            if len(done) < len(runs):
+                await sleep_fn(CI_POLL_SECONDS)
+                continue
+            failed = [r for r in runs
+                      if r.get('conclusion') not in ('success', 'neutral', 'skipped')]
+            if not failed:
+                print(f'[diff] CI: all runs passed for {short}.')
+                return (0, pr_url)
+            if fix_rounds >= CI_FIX_MAX_ROUNDS:
+                failing = ', '.join(str(r.get('displayName', '?')) for r in failed)
+                print(f'[diff] CI: still failing after {CI_FIX_MAX_ROUNDS} fix round(s) '
+                      f'({failing}). Pull request: {pr_url}')
+                return (1, pr_url)
+            fix_rounds += 1
+            names = [str(r.get('displayName', '?')) for r in failed]
+            print(f'[diff] CI: failing run(s) for {short}: {", ".join(names)}; '
+                  f'fix round {fix_rounds}/{CI_FIX_MAX_ROUNDS}')
+            request = _ci_fix_request(
+                branch, head, await _ci_failure_logs(cwd, failed), validation_cmd)
+            try:
+                await _run_implementor(
+                    impl_ctx, request, impl_model, max_failures, debug,
+                    history=implementor_history, reasoning_effort=impl_reasoning)
+            except (tools.ToolFailureLimitExceeded, KeyboardInterrupt) as e:
+                print(f'error: CI fix round {fix_rounds} was interrupted: {e}. '
+                      f'Pull request: {pr_url}', file=sys.stderr)
+                return (1, pr_url)
+            except Exception as e:
+                print(f'error: CI fix round {fix_rounds} failed: {e}. '
+                      f'Pull request: {pr_url}', file=sys.stderr)
+                return (1, pr_url)
+            # Mirror the review loop's validation step: the project's validation
+            # command must pass before the fix commit is made.
+            checks: list[ValidationCheck] = []
+            validation_passes = 0
+            while True:
+                checks = await _run_validation_cycle(
+                    cwd, validation_cmd, debug, False, True)
+                failures = _validation_findings(checks)
+                _sync_validation_todos(impl_ctx, failures)
+                if not failures:
+                    break
+                if validation_passes >= MAX_VALIDATION_FIX_PASSES:
+                    print(f'error: the CI fix did not make the validation command '
+                          f'`{validation_cmd}` pass; the fix was not committed or pushed. '
+                          f'Pull request: {pr_url}', file=sys.stderr)
+                    return (1, pr_url)
+                validation_passes += 1
+                try:
+                    await _run_implementor(
+                        impl_ctx,
+                        _cycle_fix_request(
+                            failures, checks, base_name, False, fix_rounds,
+                            todo_items=tools.format_todo_list(impl_ctx)),
+                        impl_model, max_failures, debug,
+                        history=implementor_history,
+                        reasoning_effort=impl_reasoning)
+                except (tools.ToolFailureLimitExceeded, KeyboardInterrupt) as e:
+                    print(f'error: the CI fix validation repair was interrupted: {e}. '
+                          f'Pull request: {pr_url}', file=sys.stderr)
+                    return (1, pr_url)
+                except Exception as e:
+                    print(f'error: the CI fix validation repair failed: {e}. '
+                          f'Pull request: {pr_url}', file=sys.stderr)
+                    return (1, pr_url)
+            follow_title = f'ci-fix: {", ".join(names[:2])}'
+            follow_body = _pr_title_and_body(
+                follow_title, spec_text, validation_cmd, review_result,
+                spec_decisions=list(impl_ctx.spec_decisions))[1]
+            try:
+                await _commit(cwd, follow_title, follow_body)
+                rc, _o, err = await _git('push', cwd=cwd, timeout=300)
+            except (Exception, KeyboardInterrupt) as e:
+                print(f'error: the CI fix could not be committed or pushed: {e}. '
+                      f'Pull request: {pr_url}', file=sys.stderr)
+                return (1, pr_url)
+            if rc != 0:
+                print(f'error: git push of the CI fix failed: {err.strip()}. '
+                      f'Pull request: {pr_url}', file=sys.stderr)
+                return (1, pr_url)
+            print(f'[diff] Pushed the CI fix commit to `{branch}`.')
+    except KeyboardInterrupt:
+        print(f'[diff] CI: interrupted before all runs for the latest commit '
+              f'were green; the pull request is at {pr_url}.', file=sys.stderr)
+        return (1, pr_url)
+    except PrimaryValidationUnavailable as e:
+        print(f'error: the CI fix validation could not run ({e}); the fix was not '
+              f'committed or pushed. Pull request: {pr_url}', file=sys.stderr)
+        return (1, pr_url)
 
 
 # --- orchestrator (async) -----------------------------------------------
@@ -2169,14 +2434,34 @@ async def run_diff(
                       validation=validation, review=review_result, commit=f'FAILED: {e}')
         return 1
 
-    # --- PR proposal + interactive accept/reject (with optional refine-on-reject). ---
-    exit_code, commit_title, commit_sha = await _propose_and_maybe_refine(
-        read_line, cwd, source, impl_spec, original_fields, current_repo, base_name,
-        base_ref, impl_ctx, commit_title, validation_cmd, review_result, model,
-        max_tool_failure, review_cycles, debug,
-        baseline_checks=baseline_checks,
-        impl_model=impl_model, impl_reasoning=impl_reasoning,
-        review_model=review_model, review_reasoning=review_reasoning)
-    await _report(cwd, base_ref, short, ticket_id, design='locked', validation=validation,
-                  review=review_result, commit=f'{commit_sha} ({commit_title})')
-    return exit_code
+    # --- PR: --no-pr keeps the previous interactive proposal (no push, no PR, no
+    # CI watching); the default path pushes the branch, creates the PR, and
+    # watches its CI (a failed run becomes a bounded fix round). ---
+    if args.no_pr:
+        # Interactive accept/reject, with optional refine-on-reject.
+        exit_code, commit_title, commit_sha = await _propose_and_maybe_refine(
+            read_line, cwd, source, impl_spec, original_fields, current_repo,
+            base_name, base_ref, impl_ctx, commit_title, validation_cmd,
+            review_result, model, max_tool_failure, review_cycles, debug,
+            baseline_checks=baseline_checks,
+            impl_model=impl_model, impl_reasoning=impl_reasoning,
+            review_model=review_model, review_reasoning=review_reasoning)
+        await _report(cwd, base_ref, short, ticket_id, design='locked',
+                      validation=validation, review=review_result,
+                      commit=f'{commit_sha} ({commit_title})')
+        return exit_code
+    ci_exit, pr_url = await _create_pr_and_wait_ci(
+        cwd, branch, base_name, commit_title, _commit_body, impl_ctx, impl_model,
+        validation_cmd, impl_spec, review_result, max_tool_failure, debug,
+        implementor_history, impl_reasoning=impl_reasoning)
+    if ci_exit != 0:
+        await _report(cwd, base_ref, short, ticket_id, design='locked',
+                      validation=validation, review=review_result,
+                      commit=(f'{commit_sha} ({commit_title}); '
+                              + (f'CI not green: {pr_url}' if pr_url
+                                 else 'CI not green (no PR)')))
+        return 1
+    await _report(cwd, base_ref, short, ticket_id, design='locked',
+                  validation=validation, review=review_result,
+                  commit=f'{commit_sha} ({commit_title})', pr=pr_url)
+    return 0
