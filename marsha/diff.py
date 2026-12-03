@@ -1939,7 +1939,7 @@ async def _ci_failure_logs(cwd: str, failed: list[dict[str, Any]]) -> str:
     for run in failed:
         run_id = str(run.get('databaseId', '?'))
         name = str(run.get('displayName', '?'))
-        rc, out, _err = await _gh('run', 'view', run_id, '--log-failure', cwd=cwd,
+        rc, out, _err = await _gh('run', 'view', run_id, '--log-failed', cwd=cwd,
                                   timeout=300)
         text = out.strip()
         if rc != 0 or not text:

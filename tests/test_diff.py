@@ -2651,7 +2651,7 @@ def test_run_diff_ci_failure_triggers_fix_round(tmp_path: Any, capsys: Any) -> N
 
     assert rc == 0
     # The failing run's log was fetched and fed back to the implementor.
-    assert log_view_calls == [('run', 'view', '11', '--log-failure')]
+    assert log_view_calls == [('run', 'view', '11', '--log-failed')]
     assert len(requests) == 2  # the initial implementation + the one fix round
     fix_request = requests[1]
     assert 'CI on the pushed branch' in fix_request
