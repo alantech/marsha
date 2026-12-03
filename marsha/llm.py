@@ -428,85 +428,83 @@ def _impl_editor_message(meta: MarshaMeta, oracle: str, code: str, findings: lis
 
 async def optimize_implementation(args: Any, meta: MarshaMeta, files: list[str], debug: bool = False) -> None:
     # Per-phase inner loop for the implementation, run after the candidate already passes the
-    # oracle. Reviewer personas propose findings; the editor (Cody) applies them; the guardrail
-    # re-runs the oracle and reverts any change that regresses, so the loop can never ship broken.
+    # oracle. Reviewer personas propose findings; the editor applies them; failures are reverted.
     level = args.optimize
     if level <= 0:
         return
-    b = backends.current()
-    code_file = [file for file in files if file.endswith(
-        b.source_name(meta.filename))][0]
-    test_file = [file for file in files if file.endswith(
-        b.test_name(meta.filename))][0]
-    req_files = [file for file in files if file.endswith(b.manifest_name())]
-    req_file = req_files[0] if len(req_files) > 0 else None
-    subdir = os.path.dirname(os.path.abspath(code_file))
-    oracle = cast(str, read_file(test_file))
-    # The candidate already passed the oracle, so its declared dependencies are installed in a
-    # candidate venv: the installed-env tools can introspect it. Absent a venv, build_commands
-    # drops those tools and the phase degrades to the base set.
+    backend = backends.current()
+    code_file = next(file for file in files
+                     if file.endswith(backend.source_name(meta.filename)))
+    test_file = next(file for file in files
+                     if file.endswith(backend.test_name(meta.filename)))
+    req_file = next((file for file in files
+                     if file.endswith(backend.manifest_name())), None)
+    project_dir = _project_dir(code_file)
+    oracle_source = cast(str, read_file(test_file))
     tool_ctx = None if args.no_tools else tools.ToolContext(
-        backend=b, phase='impl-opt', workdir=subdir)
+        backend=backend, phase='impl-opt', workdir=project_dir)
     registry = build_registry()
     reviewers = resolve_loop_reviewers('impl', args.impl_personas, registry)
     model = resolve_strong_model()
     severities = parse_severities(args.optimize_severity)
     prior_findings: list[Finding] = []
-    prior_preamble: str = ''
-    for i in range(level):
-        log(f'impl loop iteration {i + 1}/{level}: running reviewers')
+    prior_preamble = ''
+    for iteration in range(level):
+        current_source = cast(str, read_file(code_file))
+        current_code, oracle = backend.correction_context(
+            current_source, oracle_source)
         if tool_ctx is not None:
-            # The editor applies the prior iteration's findings and changes the files, so a
-            # summarize/find-in-file cached before the edit would describe the old content.
             tool_ctx.read_cache = {}
-        current_code = cast(str, read_file(code_file))
         user_message = _impl_review_message(meta, oracle, current_code)
-        if i > 0:
+        if iteration > 0:
             user_message += prior_round_block(prior_findings, prior_preamble)
-        findings = await run_personas(reviewers, user_message, model, 'third_stage', debug,
-                                      loop='impl', guidance=b.persona_guidance(), tool_ctx=tool_ctx,
-                                      reasoning_effort=STRONG_REASONING_EFFORT)
+        findings = await run_personas(
+            reviewers, user_message, model, 'third_stage', debug,
+            loop='impl', guidance=backend.persona_guidance(), tool_ctx=tool_ctx,
+            reasoning_effort=STRONG_REASONING_EFFORT)
         actionable = actionable_findings(findings, severities)
         if not actionable:
             if debug:
                 print(
-                    f'[Optimize impl] iteration {i + 1}: no actionable findings, converged')
+                    f'[Optimize impl] iteration {iteration + 1}: no actionable findings, converged')
             break
         actionable = await _budgeted_findings(
             meta, actionable,
             lambda fs: _impl_editor_message(meta, oracle, current_code, fs),
             model, args, debug)
         artifact, preamble = await _run_editor(
-            'impl', meta, _impl_editor_message(
-                meta, oracle, current_code, actionable),
+            'impl', meta,
+            _impl_editor_message(meta, oracle, current_code, actionable),
             model, 'third_stage', debug, tool_ctx=tool_ctx)
         if artifact is None:
             if debug:
                 print(
-                    f'[Optimize impl] iteration {i + 1}: editor failed, stopping')
+                    f'[Optimize impl] iteration {iteration + 1}: editor failed, stopping')
             break
-        backup_code = current_code
-        backup_req = cast(str, read_file(req_file)) if (
-            req_file and os.path.exists(req_file)) else None
-        write_files_from_markdown(artifact, subdir=subdir)
-        if read_file(code_file) == backup_code:
+        backups = {
+            file: cast(str, read_file(file))
+            for file in files if os.path.isfile(file)
+        }
+        backend.write_corrected_implementation(
+            artifact, current_source, project_dir)
+        if all(cast(str, read_file(file)) == content
+               for file, content in backups.items()):
             if debug:
                 print(
-                    f'[Optimize impl] iteration {i + 1}: unchanged, converged')
+                    f'[Optimize impl] iteration {iteration + 1}: unchanged, converged')
             break
-        passed, _ = await b.run_tests(code_file, test_file, req_file, debug)
+        passed, _ = await backend.run_tests(code_file, test_file, req_file, debug)
         if passed:
             if debug:
-                print(f'[Optimize impl] iteration {i + 1}: improvement kept')
+                print(
+                    f'[Optimize impl] iteration {iteration + 1}: improvement kept')
             prior_findings, prior_preamble = actionable, preamble
         else:
-            write_file(code_file, backup_code)
-            if backup_req is not None and req_file is not None:
-                write_file(req_file, backup_req)
+            for file, content in backups.items():
+                write_file(file, content)
             if debug:
                 print(
-                    f'[Optimize impl] iteration {i + 1}: regressed, reverted')
-    return
+                    f'[Optimize impl] iteration {iteration + 1}: regressed, reverted')
 
 
 async def fix_file(marsha_filename: str, filename: str, lint_text: str, retries: int = 3, debug: bool = False) -> None:
@@ -670,9 +668,19 @@ A test is at fault: {reason}'''
 
 
 def _code_from_test_md(md: str) -> str:
-    # Extract the python code from a single-file test markdown document
-    m = re.search(r'```[^\n]*\n(.*?)\n```', md, re.DOTALL)
-    return m.group(1) if m else md
+    # Extract the source code from a single-file test markdown document.
+    match = re.search(r'```[^\n]*\n(.*?)\n```', md, re.DOTALL)
+    return match.group(1) if match else md
+
+
+def _replace_rust_test_module(source: str, corrected_markdown: str) -> str:
+    """Compatibility wrapper; Rust owns the inline oracle representation."""
+    rust_backend = backends.resolve_target('rust')
+    return rust_backend.replace_oracle_source(source, corrected_markdown)
+
+
+def _project_dir(code_file: str) -> str:
+    return backends.current().project_dir(code_file)
 
 
 def _correction_review_message(meta: MarshaMeta, code: str, orig_test: str, corrected_code: str, reason: str) -> str:
@@ -792,15 +800,12 @@ async def test_and_fix_files(meta: MarshaMeta, files: list[str], retries: int = 
         if debug:
             print('Test failed, diagnosing the root cause')
             print(test_results)
-        test = cast(str, read_file(test_file))
-        code = cast(str, read_file(code_file))
-        # Diagnose whether the implementation or a test is at fault, then route to the matching
-        # fix. Only one artifact is ever edited per pass: the implementation fix structurally
-        # cannot touch the oracle, and the (spec-anchored, double-checked) test correction is the
-        # only path that may.
+        source = cast(str, read_file(code_file))
+        oracle_source = cast(str, read_file(test_file))
+        code, test = b.correction_context(source, oracle_source)
         verdict = await diagnose_failure(meta, code, test, test_results)
         log(f'diagnosis: fault={verdict["fault"]} - {verdict["reason"]}')
-        subdir = '/'.join(code_file.split('/')[:-1])
+        subdir = _project_dir(code_file)
         if verdict['fault'] == 'test':
             if debug:
                 print(f'Punting back to the test layer: {verdict["reason"]}')
@@ -809,15 +814,14 @@ async def test_and_fix_files(meta: MarshaMeta, files: list[str], retries: int = 
             if args is not None and args.optimize > 0:
                 fixed = await validate_test_correction(
                     meta, code, test, fixed, verdict['reason'], args, debug=debug, subdir=subdir)
-            write_files_from_markdown(fixed, subdir=subdir)
+            b.write_corrected_oracle(fixed, source, test_file, subdir)
         else:
             if debug:
                 print(f'Fixing the implementation: {verdict["reason"]}')
             fixed = await fix_implementation(
                 meta, code, test, test_results, verdict['reason'], debug=debug)
-            write_files_from_markdown(fixed, subdir=subdir)
-        # Re-run the tests recursively; the recursion ejects when they pass. The file paths are
-        # stable across passes (same directory), so pass the original file list down unchanged.
+            b.write_corrected_implementation(fixed, source, subdir)
+        # Re-run tests recursively; artifact paths are stable across passes.
         return await test_and_fix_files(meta, files, retries - 1, debug, args)
 
 
@@ -839,11 +843,6 @@ async def generate_code(args: Any, meta: MarshaMeta, n_results: int, debug: bool
                 print_diagnostic('error', error)
             if not check['compilable']:
                 sys.exit(1)
-        # Oracle-first: generate the spec-anchored test suite, then generate implementations
-        # against it. Each candidate is (impl, oracle); the oracle is the single canonical string
-        # every impl is written against, and the backend composes them into the on-disk layout
-        # at write time, so the impl path can never touch the oracle. With tool use on, both
-        # stages may look external APIs up through the fake terminal instead of guessing.
         tool_use = not args.no_tools
         oracle = await gpt_test_suite(meta, tool_use, debug=debug)
         log(f'oracle test suite generated ({len(oracle)} chars)')
@@ -865,8 +864,7 @@ async def generate_code(args: Any, meta: MarshaMeta, n_results: int, debug: bool
         raise e
     finally:
         t2 = time.time()
-        stats.first_stage.total_time = prettify_time_delta(
-            t2 - t1)
+        stats.first_stage.total_time = prettify_time_delta(t2 - t1)
     return cands
 
 

@@ -109,9 +109,9 @@ Before generating any code, the compiler runs a sanity check that the definition
 
 The compiler then generates a test suite for the definition — the *oracle* — anchored to the description and examples in the `.mrsh` file, and only then generates the implementation to satisfy it. The implementation is written against this fixed oracle rather than the two being generated independently and reconciled afterwards.
 
-During the code and test generation stages — and, with `--optimize`, in the optimization and test-correction loops — the LLM has a simple *fake terminal* for looking up information it does not have. If it decides it needs more, it ends a response with a single line beginning with `$`; the compiler executes the command, feeds the result back (wrapped as explicitly-untrusted reference data), and repeats until the LLM produces its final output with no trailing command. The tools are grouped by category and scoped per phase. The language-agnostic set — the general web (`web-search`, `view-web-page`, with an SSRF guard) and sandboxed computation (`calc`, an isolated QuickJS subprocess) — is defined once in [`marsha/tools.py`](./marsha/tools.py) and shared by every target; the language-specific set — the package registry (for Python: `search-dependencies`, `dependency-docs`) and, only in the optimize/correction loops where a candidate virtualenv exists, installed-environment introspection (`list-dependencies`, `show-dependency`, `list-symbols`, `show-symbol`) — is layered on by the target's backend in [`marsha/backends/`](./marsha/backends/), so adding a target only adds its registry and environment tools. The MCP standard is deliberately out of scope. `--no-tools` disables the interface. When a generated implementation fails the oracle, the compiler diagnoses whether the fault lies in the implementation or in a test: a faulty implementation is fixed directly, while a test that over-specifies or contradicts the definition is corrected through a separate, spec-anchored pass that must justify every change against the definition and will not weaken a test that is actually correct. The implementation is never allowed to edit the tests, and the tests are only ever edited by that spec-anchored path, so a correct test is never bent to match a buggy implementation.
+During code and test generation and optimization, the shared fake terminal provides language-agnostic web lookup and sandboxed computation plus backend-specific dependency and environment tools: Python uses PyPI and its candidate environment, Rust uses crates.io and Cargo, and TypeScript uses npm and Node. The environment tools are available only when a candidate project exists. `--no-tools` disables the interface. When generated code fails its oracle, Marsha diagnoses whether the implementation or test is at fault; implementation fixes preserve the oracle, while test corrections remain spec-anchored.
 
-The TDD methodology above (sanity check, oracle-first generation, diagnose→fix routing, persona review loops) is target-language-agnostic: the language-specific steps — prompts, artifact naming and layout, output validation, linting, formatting, test execution, and the runnable-CLI step — are delegated to a **language backend** in [`marsha/backends/`](./marsha/backends/), selected with `--target`. Only the Python backend is wired today; the registry and dispatch are ready for additional targets.
+The TDD methodology above (sanity check, oracle-first generation, diagnose→fix routing, persona review loops) is target-language-agnostic: the language-specific steps — prompts, artifact naming and layout, output validation, linting, formatting, test execution, and runnable-CLI setup — are delegated to a **language backend** in [`marsha/backends/`](./marsha/backends/), selected with `--target`. Python (the default), Rust, and TypeScript (alias `ts`) are wired targets.
 
 An optional `--optimize <level>` flag spends additional LLM iterations refining the result, one inner loop per phase. A higher level runs more review iterations: the test suite is double-checked for coverage and fidelity against the definition (every stated behavior is tested and nothing is invented), the implementation is iterated for performance, safety, and code quality — with each change re-run against the oracle and reverted if it regresses — and any test correction is re-validated against the definition before it is applied. The default level is 0, which disables these loops and changes neither behavior nor cost.
 
@@ -196,14 +196,13 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -t, --target TARGET   Target language for the generated code, by backend id
-                        or alias (default: python). Only `python` is wired
-                        today; the registry is ready for more.
+  -t, --target TARGET   Target language: python, rust, or typescript
+                        (alias: ts; default: python).
   --target-version TARGET_VERSION
-                        Version of the target language the generated code
-                        should target, eg 3.12 for Python (where it becomes
-                        the project requires-python). Default: the interpreter
-                        running Marsha.
+                        Target version (Python interpreter version, Rust stable
+                        X.Y.Z up to rustc, or TypeScript stable X.Y.Z matching
+                        installed major/minor and no newer patch). Defaults to
+                        the installed target toolchain.
   -d, --debug           Turn on debug logging
   --trace               Also write a live, timestamped progress trace to
                         stderr (each phase and every LLM request, with its
@@ -291,8 +290,8 @@ options:
 * `--context-window` Overrides the context window (in tokens) used to size review/editor prompts. It is auto-detected from the service when possible (eg a llama.cpp server's `n_ctx`), else a documented default is used; set it if your backend mis-reports its window.
 * `--context-cap` The fraction of the context window a single prompt may occupy before its findings are compacted (default `0.5`).
 * `--provider` Selects the LLM provider: `openai` (default; any OpenAI-compatible API) or `anthropic` (Claude, keyed by `CLAUDE_API_KEY` or `ANTHROPIC_API_KEY`).
-* `--target` Selects the target language for the generated code, by backend id or alias (`python`, default). The compiler's language-specific steps — prompts, artifact layout, validation, linting, formatting, test execution, and the runnable-CLI helper — are delegated to a language backend; only `python` is wired today, and the registry is ready for more.
-* `--target-version` The version of the target language the generated code should target (eg `3.12` for Python, where it becomes the project's `requires-python`). Defaults to the interpreter running Marsha — the only one the generated code is verified against.
+* `--target` Selects the target language (`python`, default; `rust`; or `typescript`, alias `ts`). Each backend owns its prompts, project layout, validation, linting, formatting, test execution, and CLI setup.
+* `--target-version` Selects the target language version. Python accepts its existing version syntax. Rust accepts a stable `X.Y.Z` no newer than the installed `rustc`; TypeScript requires stable `X.Y.Z` with matching installed major/minor and a patch no newer than the installed compiler. Defaults to the installed target toolchain version.
 
 ## Reviewing an existing codebase
 

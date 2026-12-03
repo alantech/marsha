@@ -158,8 +158,9 @@ def write_composed(files: dict[str, str], subdir: str | None = None) -> list[str
     paths: list[str] = []
     for name, content in files.items():
         path = f'{subdir}/{name}' if subdir is not None else name
-        if subdir is not None:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         write_file(path, content)
         paths.append(path)
     return paths

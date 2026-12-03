@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import signal
 import sys
 import tempfile
@@ -38,10 +39,12 @@ compile_parser = sub.add_parser(
     'compile',
     help='Compile a .mrsh definition into generated code and a test suite.')
 compile_parser.add_argument('source')
-compile_parser.add_argument('-t', '--target', default='python',
-                            help='Target language for the generated code, by backend id or alias (default: python). Only `python` is wired today; the registry is ready for more.')
-compile_parser.add_argument('--target-version',
-                            help='Version of the target language the generated code should target, eg 3.12 for Python (where it becomes the project requires-python). Default: the interpreter running Marsha.')
+compile_parser.add_argument(
+    '-t', '--target', default='python',
+    help='Target language: python, rust, or typescript (alias: ts; default: python).')
+compile_parser.add_argument(
+    '--target-version',
+    help='Target version (Python interpreter version, Rust stable X.Y.Z up to rustc, or TypeScript stable X.Y.Z matching installed major/minor and no newer patch). Defaults to the installed target toolchain.')
 compile_parser.add_argument('-d', '--debug', action='store_true',
                             help='Turn on debug logging')
 compile_parser.add_argument('--trace', action='store_true',
@@ -205,6 +208,16 @@ config_unset_parser = config_sub.add_parser(
     help='Remove a key from the config file.')
 config_unset_parser.add_argument(
     'key', help='The config key to remove; see `marsha config list` for the supported keys.')
+
+
+def _persist_candidate_files(files: list[str], candidate_root: str) -> None:
+    """Copy every composed candidate artifact to its project-relative output path."""
+    for candidate_file in files:
+        relative_path = os.path.relpath(candidate_file, candidate_root)
+        destination_dir = os.path.dirname(relative_path)
+        if destination_dir:
+            os.makedirs(destination_dir, exist_ok=True)
+        copy_file(candidate_file, relative_path)
 
 
 def _normalize_argv(argv: list[str]) -> tuple[list[str], bool]:
@@ -407,17 +420,13 @@ async def main(args: Any) -> None:
             done_task_name = await run_parallel_tasks(tasks)
             print('Writing generated code to files...')
             group = [g for g in file_groups if g[0] == done_task_name][0]
+            group_index = file_groups.index(group)
+            candidate_root = tmp_directories[group_index].name
+            _persist_candidate_files(group, candidate_root)
             source_dest = backend.source_name(meta.filename)
-            copy_file(done_task_name, source_dest)
-            if not args.exclude_main_helper:
+            if (not args.exclude_main_helper
+                    and backend.id == 'python'):
                 backend.make_executable(source_dest)
-            test_file = [f for f in group if f.endswith(
-                backend.test_name(meta.filename))][0]
-            copy_file(test_file, backend.test_name(meta.filename))
-            manifests = [f for f in group if f.endswith(
-                backend.manifest_name())]
-            if len(manifests) > 0:
-                copy_file(manifests[0], backend.manifest_name())
         except Exception as e:
             print('Failed to generate working code.')
             print(e)

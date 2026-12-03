@@ -38,13 +38,15 @@ def test_registry_resolves_python_by_id_and_alias() -> None:
 
 def test_registry_rejects_unknown_target() -> None:
     try:
-        backends.resolve_target('rust')
+        backends.resolve_target('cobol')
         assert False, 'expected an exception'
     except Exception as e:
         assert 'python' in str(e)
-
+        assert 'rust' in str(e)
+        assert 'typescript' in str(e)
 
 # --- naming / contract ---------------------------------------------------------
+
 
 def test_naming() -> None:
     b = PythonBackend()
@@ -92,15 +94,19 @@ def test_resolve_target_version_rejects_invalid() -> None:
 
 def test_impl_prompt_renders_target_version() -> None:
     meta = make_meta()
-    assert 'requires-python = ">=3.12"' in PythonBackend('3.12').impl_prompt(meta)
-    assert 'requires-python = ">=3.13"' in PythonBackend('3.13').impl_prompt(meta)
-    assert 'requires-python = ">=3.12"' in PythonBackend('3.12').fix_impl_prompt(meta)
+    assert 'requires-python = ">=3.12"' in PythonBackend(
+        '3.12').impl_prompt(meta)
+    assert 'requires-python = ">=3.13"' in PythonBackend(
+        '3.13').impl_prompt(meta)
+    assert 'requires-python = ">=3.12"' in PythonBackend(
+        '3.12').fix_impl_prompt(meta)
 
 
 def test_impl_editor_template_renders_target_version() -> None:
     from marsha import personas
     _, system = personas.load_editor('impl')
-    out = system.format(filename='example', void_note='', target_version='3.13')
+    out = system.format(filename='example', void_note='',
+                        target_version='3.13')
     assert 'requires-python = ">=3.13"' in out
 
 
@@ -120,7 +126,8 @@ def test_compose_with_manifest() -> None:
         'example_test.py': 'tests\n',
     }
     # The source file comes first, then the manifest, then the oracle.
-    assert list(composed) == ['example.py', 'pyproject.toml', 'example_test.py']
+    assert list(composed) == ['example.py',
+                              'pyproject.toml', 'example_test.py']
 
 
 def test_compose_without_manifest() -> None:
@@ -170,7 +177,8 @@ def test_validate_impl_manifest_must_follow_structure() -> None:
     # The full expected structure validates.
     assert b.validate_markdown(with_manifest(SKELETON), 'impl', 'example')
     # Not valid TOML.
-    assert not b.validate_markdown(with_manifest('not [toml'), 'impl', 'example')
+    assert not b.validate_markdown(
+        with_manifest('not [toml'), 'impl', 'example')
     # A [project] table alone is not the expected structure (no build configuration).
     assert not b.validate_markdown(
         with_manifest('[project]\nname = "example"\nversion = "0.1.0"\n'), 'impl', 'example')
@@ -185,7 +193,8 @@ def test_validate_oracle() -> None:
     ok = '# example_test.py\n\n```py\nx\n```\n'
     assert b.validate_markdown(ok, 'oracle', 'example')
     assert not b.validate_markdown(ok, 'oracle', 'other')
-    assert not b.validate_markdown('# example.py\n\n```py\nx\n```\n', 'oracle', 'example')
+    assert not b.validate_markdown(
+        '# example.py\n\n```py\nx\n```\n', 'oracle', 'example')
 
 
 def test_validate_unit_uses_verbatim_name() -> None:
@@ -198,7 +207,8 @@ def test_validate_unit_uses_verbatim_name() -> None:
 
 
 def test_validate_unknown_kind_is_false() -> None:
-    assert not PythonBackend().validate_markdown('# a\n\n```py\nx\n```\n', 'bogus', 'a')
+    assert not PythonBackend().validate_markdown(
+        '# a\n\n```py\nx\n```\n', 'bogus', 'a')
 
 
 # --- prompt templates (byte-exact anchors) ----------------------------------------
@@ -315,9 +325,11 @@ def test_run_tests_pass_and_fail(tmp_path: Any) -> None:
 
     write_test('ok_test.py', 3)
     write_test('bad_test.py', 4)
-    passed, _ = asyncio.run(b.run_tests(code, f'{tmp_path}/ok_test.py', None, False))
+    passed, _ = asyncio.run(b.run_tests(
+        code, f'{tmp_path}/ok_test.py', None, False))
     assert passed is True
-    passed, results = asyncio.run(b.run_tests(code, f'{tmp_path}/bad_test.py', None, False))
+    passed, results = asyncio.run(b.run_tests(
+        code, f'{tmp_path}/bad_test.py', None, False))
     assert passed is False
     assert 'AssertionError' in results or 'FAILED' in results
 
@@ -332,7 +344,8 @@ def test_valid_manifest_structure() -> None:
                                               'dependencies = ["numpy"]'), 'example')
     # A name PEP 508-equivalent to the filename (dashes/underscores) is accepted.
     dashed = SKELETON.replace('name = "example"', 'name = "data-mangling"')
-    dashed = dashed.replace('py-modules = ["example"]', 'py-modules = ["data_mangling"]')
+    dashed = dashed.replace(
+        'py-modules = ["example"]', 'py-modules = ["data_mangling"]')
     assert b._valid_manifest(dashed, 'data_mangling')
 
     def broken(toml: str | None) -> Any:
@@ -341,20 +354,31 @@ def test_valid_manifest_structure() -> None:
     broken('')
     broken(None)
     broken('this is not [toml')
-    broken('[tool.setuptools]\npy-modules = ["example"]\n')             # no [project] table
-    broken('[project]\nversion = "0.1.0"\n')                            # no name
-    broken('[project]\nname = 42\nversion = "0.1.0"\n')                 # name not a string
-    broken('[project]\nname = "has spaces"\nversion = "0.1.0"\n')       # invalid PEP 508 name
-    broken('[project]\nname = "other"\nversion = "0.1.0"\n')            # name not the filename
-    broken('[project]\nname = "example"\n')                             # no version
-    broken('[project]\nname = "example"\nversion = ""\n')               # empty version
-    broken('[project]\nname = "example"\nversion = "0.1.0"\n')          # no build-system
+    # no [project] table
+    broken('[tool.setuptools]\npy-modules = ["example"]\n')
+    # no name
+    broken('[project]\nversion = "0.1.0"\n')
+    # name not a string
+    broken('[project]\nname = 42\nversion = "0.1.0"\n')
+    # invalid PEP 508 name
+    broken('[project]\nname = "has spaces"\nversion = "0.1.0"\n')
+    # name not the filename
+    broken('[project]\nname = "other"\nversion = "0.1.0"\n')
+    # no version
+    broken('[project]\nname = "example"\n')
+    # empty version
+    broken('[project]\nname = "example"\nversion = ""\n')
+    # no build-system
+    broken('[project]\nname = "example"\nversion = "0.1.0"\n')
     broken(SKELETON.replace('build-backend = "setuptools.build_meta"',
                             'build-backend = "hatchling.build"'))       # wrong backend
     broken(SKELETON.replace('requires = ["setuptools>=61"]', 'requires = []'))
-    broken(SKELETON.replace('requires = ["setuptools>=61"]', 'requires = ["wheel"]'))
-    broken(SKELETON.replace('[tool.setuptools]\npy-modules = ["example"]\n', ''))
-    broken(SKELETON.replace('py-modules = ["example"]', 'py-modules = ["other"]'))
+    broken(SKELETON.replace(
+        'requires = ["setuptools>=61"]', 'requires = ["wheel"]'))
+    broken(SKELETON.replace(
+        '[tool.setuptools]\npy-modules = ["example"]\n', ''))
+    broken(SKELETON.replace(
+        'py-modules = ["example"]', 'py-modules = ["other"]'))
     broken(SKELETON.replace('py-modules = ["example"]',
                             'py-modules = ["example", "example_test"]'))
 
@@ -362,7 +386,8 @@ def test_valid_manifest_structure() -> None:
 def test_manifest_deps(tmp_path: Any) -> None:
     b = PythonBackend()
     p = f'{tmp_path}/pyproject.toml'
-    write_file(p, '[project]\nname = "example"\ndependencies = [\n    "numpy",\n    "six",\n]\n')
+    write_file(
+        p, '[project]\nname = "example"\ndependencies = [\n    "numpy",\n    "six",\n]\n')
     assert b._manifest_deps(p) == ['numpy', 'six']
     write_file(p, '[project]\nname = "example"\ndependencies = []\n')
     assert b._manifest_deps(p) == []

@@ -4,7 +4,7 @@ import asyncio
 import os
 from typing import Any
 
-from marsha.utils import run_subprocess, write_file_no_follow
+from marsha.utils import run_subprocess, write_composed, write_file_no_follow
 
 
 def test_run_subprocess_timeout_kills_and_reaps() -> None:
@@ -165,3 +165,20 @@ def test_write_file_no_follow_windows_fallback_refuses_symlink(
     regular = tmp_path / 'regular.txt'
     write_file_no_follow(str(regular), 'hello')
     assert regular.read_text() == 'hello'
+
+
+def test_write_composed_creates_nested_parent_directories_without_subdir(
+        tmp_path: Any, monkeypatch: Any) -> None:
+    monkeypatch.chdir(tmp_path)
+    files = {
+        'src/lib.rs': 'pub fn answer() -> u32 { 42 }',
+        'Cargo.toml': '[package]\\nname = "example"\\n',
+        'src/main.rs': 'fn main() {}',
+    }
+
+    paths = write_composed(files)
+
+    assert paths == list(files)
+    assert (tmp_path / 'src' / 'lib.rs').read_text() == files['src/lib.rs']
+    assert (tmp_path / 'Cargo.toml').read_text() == files['Cargo.toml']
+    assert (tmp_path / 'src' / 'main.rs').read_text() == files['src/main.rs']

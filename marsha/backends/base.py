@@ -17,8 +17,8 @@ language-specific leaf to a LanguageBackend:
   calc) is defined once in `marsha.tools`; a backend layers its language-specific
   tools (package registry + installed-env introspection) on top of it.
 
-Only `python` is wired in today; the registry in `marsha.backends` is ready for
-more (issue #204; Rust is the first follow-on, #183).
+Python, Rust, and TypeScript are wired in the registry; Python remains the default target. Additional
+targets can extend this contract without changing the shared generation pipeline.
 """
 
 from marsha.meta import MarshaMeta
@@ -125,6 +125,36 @@ class LanguageBackend:
         (implementation + optional manifest; name is the function name), or
         'unit' (a single file whose first header must be `name` verbatim)."""
         raise NotImplementedError
+
+    def project_dir(self, code_file: str) -> str:
+        """Return the working directory for this backend's source artifact."""
+        import os
+
+        return os.path.dirname(os.path.abspath(code_file))
+
+    def correction_context(self, source: str, oracle: str) -> tuple[str, str]:
+        """Return implementation and oracle text used by failure correction."""
+        return source, oracle
+
+    def replace_oracle_source(self, source: str, markdown: str) -> str:
+        """Return source with the corrected oracle represented in this backend's layout."""
+        raise NotImplementedError
+
+    def write_corrected_oracle(
+        self, markdown: str, source: str, test_file: str, project_dir: str
+    ) -> None:
+        """Persist corrected oracle markdown in this backend's artifact layout."""
+        from marsha.parse import write_files_from_markdown
+
+        write_files_from_markdown(markdown, subdir=project_dir)
+
+    def write_corrected_implementation(
+        self, markdown: str, source: str, project_dir: str
+    ) -> None:
+        """Persist corrected implementation markdown while preserving backend-owned oracle data."""
+        from marsha.parse import write_files_from_markdown
+
+        write_files_from_markdown(markdown, subdir=project_dir)
 
     # --- toolchain leaves -------------------------------------------------------
 
