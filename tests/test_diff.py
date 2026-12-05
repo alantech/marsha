@@ -2341,9 +2341,10 @@ def test_review_loop_adjudication_survives_consolidation_label_swap() -> None:
         # co-reviewer's label, so the rejected thread's identity is lost in the merged finding.
         names = {f.get('name') for f in findings}
         if 'Mik' in names and 'Felix' in names:
-            return ([dict(felix('A13'))]
-                    + [f for f in findings
-                       if f.get('name') not in ('Mik', 'Felix')])
+            # A fresh merged finding: same content as Felix's, so the thread still matches
+            # by concern, under the co-reviewer's label.
+            return [felix('A13')] + [f for f in findings
+                                     if f.get('name') not in ('Mik', 'Felix')]
         return list(findings)
 
     async def implementor_pass(ctx: tools.ToolContext, request: str, *a: Any,
