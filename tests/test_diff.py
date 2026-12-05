@@ -2054,7 +2054,16 @@ def test_thread_identity_matches_across_label_and_line_churn() -> None:
     assert not diff._same_thread(a, other_reviewer)
     assert not diff._same_thread(a, other_file)
     assert not diff._same_thread(a, other_topic)
+    # The concern identity ignores the reviewer (adjudication binds to the concern, not to who
+    # raised it): the other reviewer's finding is the same concern, the other file is not.
+    assert diff._same_concern(a, other_reviewer)
+    assert not diff._same_concern(a, other_file)
+    assert not diff._same_concern(a, other_topic)
+    # Line ranges and `;`-separated multi-file locations still resolve to the file: run-69's
+    # only near-miss died on '...py:447-450' vs '...py:443-449' (the old strip kept the range).
     assert diff._file_path('a.py:10') == 'a.py'
+    assert diff._file_path('a.py:10-20') == 'a.py'
+    assert diff._file_path('a.py:10-20; b.py:30') == 'a.py'
     assert diff._file_path('a.py') == 'a.py'
     assert diff._file_path('') == ''
 
@@ -2077,6 +2086,23 @@ def test_prior_rejection_detects_re_raised_rejected_thread() -> None:
                       'location': 'src/core.py:42',
                       'desc': 'the retry loop never backs off between attempts'}
     assert diff._prior_rejection(history, other) is None
+    # The trigger is name-agnostic: a DIFFERENT reviewer re-raising the rejected concern is
+    # the same stalemate (the adjudicator weighs the contract, not the reviewer).
+    other_reviewer: Finding = {**re_raised, 'name': 'Kit'}
+    prior2 = diff._prior_rejection(history, other_reviewer)
+    assert prior2 is not None and prior2[0] is rejected and prior2[1] == reason
+    # A harness closure recorded in the history is not an implementor rejection, so it never
+    # feeds the adjudicator as a rejection reason.
+    closure = ('Closed by the review harness: refuted two cycles in a row — '
+               'the alias is a plain type alias at src/core.py:4')
+    assert diff._prior_rejection([([rejected], {'Sage-A1': closure})],
+                                 re_raised) is None
+    # The newest rejection is the implementor's current position: it wins over an older one.
+    stale = 'an older reason'
+    layered = [([rejected], {'Sage-A1': stale}),
+               ([rejected], {'Sage-A1': reason})]
+    prior3 = diff._prior_rejection(layered, re_raised)
+    assert prior3 is not None and prior3[1] == reason
 
 
 def test_review_loop_closure_survives_label_churn() -> None:
@@ -2271,6 +2297,192 @@ def test_review_loop_adjudication_close_drops_re_raised_thread() -> None:
     assert cycle2_rejections['Sage-C3'].startswith('Closed by the review harness:')
     assert 'spec adjudication upheld the rejection' in cycle2_rejections['Sage-C3']
     assert 'the spec streams bodies unbounded' in cycle2_rejections['Sage-C3']
+
+
+def test_review_loop_adjudication_survives_consolidation_label_swap() -> None:
+    # Run-69 c10 -> c11: the panel re-raises a rejected thread under TWO reviewers; the
+    # consolidation merges them and keeps the OTHER reviewer's [Name-Label] (the one with no
+    # rejection on record). The adjudication trigger must still see the rejected thread, via
+    # the raw (pre-consolidation) panel, and a CLOSE verdict drops the merged finding so the
+    # loop can finish clean on the unrelated open finding.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    def mik(label: str) -> Finding:
+        return {'name': 'Mik', 'label': label, 'severity': 'MAJOR',
+                'location': 'marsha/backends/rust.py:438',
+                'desc': 'invalid exception syntax prevents importing the backend module',
+                'support': ''}
+
+    def felix(label: str) -> Finding:
+        return {'name': 'Felix', 'label': label, 'severity': 'MAJOR',
+                'location': 'marsha/backends/rust.py:460',
+                'desc': ('invalid python exception syntax prevents importing the rust '
+                         'backend module'),
+                'support': ''}
+
+    def otto(label: str) -> Finding:
+        return {'name': 'Otto', 'label': label, 'severity': 'MAJOR',
+                'location': 'tests/test_rust_backend.py:797',
+                'desc': 'the rust backend test suite skips the http error contract',
+                'support': ''}
+
+    panel = AsyncMock(side_effect=[
+        [mik('A8'), otto('A1')],
+        [mik('A8'), felix('A13'), otto('A1')],
+        []])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    adjudicator = AsyncMock(
+        return_value=('close', 'the syntax is valid under PEP 758'))
+    repair_requests: list[str] = []
+
+    async def consolidate(findings: list[Finding], *a: Any,
+                          **k: Any) -> list[Finding]:
+        # The run-69 shape: when both reviewers raise the thread, the merged group keeps the
+        # co-reviewer's label, so the rejected thread's identity is lost in the merged finding.
+        names = {f.get('name') for f in findings}
+        if 'Mik' in names and 'Felix' in names:
+            return ([dict(felix('A13'))]
+                    + [f for f in findings
+                       if f.get('name') not in ('Mik', 'Felix')])
+        return list(findings)
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *a: Any,
+                               **k: Any) -> str:
+        repair_requests.append(request)
+        for item in ctx.todo_items:
+            if (item.source == 'review' and not item.completed
+                    and 'exception syntax' in item.text):
+                tools.reject_todo_item(
+                    ctx, item.id, 'python 3.15 accepts this syntax (PEP 758)')
+                continue
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, '_consolidate_panel_findings', new=consolidate), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated), \
+         patch.object(diff, 'adjudicate_rejected_finding', new=adjudicator):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 3))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 3
+    # The trigger fired ONCE, and the adjudicator saw the RAW identity (the reviewer whose
+    # rejection is on record), not the consolidated co-reviewer's label.
+    assert adjudicator.await_count == 1
+    assert adjudicator.await_args is not None
+    assert adjudicator.await_args.args[1]['name'] == 'Mik'
+    assert adjudicator.await_args.args[2] == 'python 3.15 accepts this syntax (PEP 758)'
+    assert adjudicator.await_args.args[3]['name'] == 'Mik'
+    # The closure of the merged finding reached the implementor as a closed finding, not an
+    # actionable one.
+    assert 'closed by the review harness' in repair_requests[1]
+    closed = (repair_requests[1].split('[tool:closed-findings]')[1]
+              .split('[/tool:closed-findings]')[0])
+    assert 'exception syntax' in closed
+    ordinary = (repair_requests[1].split('[tool:ci-review-findings]')[1]
+                .split('[/tool:ci-review-findings]')[0])
+    assert 'exception syntax' not in ordinary
+
+
+def test_review_loop_carried_rejected_thread_reaches_adjudicator() -> None:
+    # Run-69 c3-c9: the panel stops raising the rejected thread but the meta-reviewer keeps
+    # it open, and the implementor re-rejects it on carry-forward. The adjudication loop scans
+    # only this cycle's panel, so the carried thread must be escalated from the carried set;
+    # a CLOSE verdict removes it, the closure reaches the reviewers' history, and the run can
+    # finish clean. The untrimmed history is asserted along the way: the last gate sees all
+    # three past cycles, not a two-cycle window.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    def sage(label: str) -> Finding:
+        return {'name': 'Sage', 'label': label, 'severity': 'MAJOR',
+                'location': 'marsha/backends/rust.py:438',
+                'desc': 'invalid exception syntax prevents importing the backend module',
+                'support': ''}
+
+    def cleo(label: str) -> Finding:
+        return {'name': 'Cleo', 'label': label, 'severity': 'MAJOR',
+                'location': 'tests/test_rust_backend.py:797',
+                'desc': 'the rust backend test suite skips the http error contract',
+                'support': ''}
+
+    panel = AsyncMock(side_effect=[
+        [sage('A1'), cleo('A1')],
+        [cleo('A1')],
+        [cleo('C1')],
+        []])
+    meta = AsyncMock(side_effect=[
+        # c2: the panel is silent on Sage, the meta-reviewer carries the rejected thread open.
+        ValidationMetaResult([sage('A1')], [], 'kept open'),
+        # c3/c4: nothing carried.
+        ValidationMetaResult([], [], 'resolved'),
+        ValidationMetaResult([], [], 'resolved')])
+    adjudicator = AsyncMock(
+        return_value=('close', 'the syntax is valid under PEP 758'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *a: Any,
+                               **k: Any) -> str:
+        repair_requests.append(request)
+        for item in ctx.todo_items:
+            if (item.source == 'review' and not item.completed
+                    and 'exception syntax' in item.text):
+                tools.reject_todo_item(
+                    ctx, item.id, 'python 3.15 accepts this syntax (PEP 758)')
+                continue
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated), \
+         patch.object(diff, 'adjudicate_rejected_finding', new=adjudicator):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 4))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 4
+    # Escalated once, from the CARRIED set (the panel never re-raised it), with the original
+    # rejection reason and the carried finding as the re-raise.
+    assert adjudicator.await_count == 1
+    assert adjudicator.await_args is not None
+    assert adjudicator.await_args.args[1]['name'] == 'Sage'
+    assert adjudicator.await_args.args[2] == 'python 3.15 accepts this syntax (PEP 758)'
+    assert adjudicator.await_args.args[3]['name'] == 'Sage'
+    # The c2 closure reached the implementor as a closed finding (not an actionable one), and
+    # the reviewers' next history records it with the carry-forward reason.
+    assert 'closed by the review harness' in repair_requests[1]
+    closed = (repair_requests[1].split('[tool:closed-findings]')[1]
+              .split('[/tool:closed-findings]')[0])
+    assert 'exception syntax' in closed
+    history = panel.await_args_list[2].kwargs['review_history']
+    cycle2_findings, cycle2_rejections = history[1]
+    assert any(f.get('name') == 'Sage' for f in cycle2_findings)
+    assert cycle2_rejections['Sage-A1'].startswith('Closed by the review harness:')
+    assert 'carry-forward' in cycle2_rejections['Sage-A1']
+    # The history is kept in full: the c4 gate sees all three past cycles, not a window.
+    assert len(panel.await_args_list[3].kwargs['review_history']) == 3
 
 
 def test_reviewer_history_block_shows_critic_refutation() -> None:

@@ -71,10 +71,6 @@ MAX_VALIDATION_FIX_PASSES = 3
 # session's progress, so a fresh session (fresh transcript, fresh bounce counter) can resume
 # from them instead of discarding the work.
 IMPL_PROTOCOL_RETRIES = 2
-# How many past review cycles each reviewer re-reads when the panel re-reviews: enough to check
-# whether the implementor addressed its prior findings or rejected them (and why) — not the full
-# history, which the reviewer no longer needs once the code is in its final state.
-REVIEW_HISTORY_CYCLES = 2
 # Minimum Jaccard overlap of content tokens for two findings to count as the same thread
 # (the closure and adjudication track a re-raised concern across the positional label churn and
 # line drift that exact-match deduping and the [Name-Label] key cannot).
@@ -843,13 +839,15 @@ def _closed_findings_block(findings: list[Finding]) -> str:
 
 
 def _file_path(location: str) -> str:
-    # The file path of a location, with its trailing :<line> stripped (line numbers drift as the
-    # code is edited, so two findings at the same file on different lines are still the same
-    # thread). Empty stays empty.
+    # The file path of a location: the first file of a `;`-separated list, with its trailing
+    # :<line> or :<line>-<line> suffix stripped (line numbers and ranges drift as the code is
+    # edited, so two findings at the same file on different lines are still the same thread).
+    # Empty stays empty.
     loc = (location or '').strip()
     if not loc:
         return ''
-    return re.sub(r':\d+\s*$', '', loc).strip()
+    first = loc.split(';', 1)[0].strip()
+    return re.sub(r':\d+(?:-\d+)?\s*$', '', first).strip()
 
 
 def _desc_tokens(desc: str) -> frozenset[str]:
@@ -859,12 +857,12 @@ def _desc_tokens(desc: str) -> frozenset[str]:
         t for t in re.findall(r'[a-z0-9]+', (desc or '').lower()) if len(t) > 2)
 
 
-def _same_thread(a: Finding, b: Finding) -> bool:
-    # True when two findings are the same thread: the same reviewer, the same file (or one of
-    # them unlocated), and similar descriptions (content-token overlap above the threshold).
-    # Tolerates the positional label churn and the line drift that defeat exact matching.
-    if str(a.get('name', '')) != str(b.get('name', '')):
-        return False
+def _same_concern(a: Finding, b: Finding) -> bool:
+    # True when two findings raise the same concern, regardless of which reviewer raised them:
+    # the same file (or one of them unlocated) and similar descriptions (content-token overlap
+    # above the threshold). This is the identity that adjudication binds to: the spec adjudicator
+    # rules on the concern against the locked contract, not on who raised it, so a re-raise
+    # under a different reviewer's name is the same closed or mandated thread.
     fa, fb = _file_path(str(a.get('location', ''))), _file_path(
         str(b.get('location', '')))
     if fa and fb and fa != fb:
@@ -877,20 +875,34 @@ def _same_thread(a: Finding, b: Finding) -> bool:
     return union > 0 and len(ta & tb) / union >= _THREAD_SIMILARITY
 
 
+def _same_thread(a: Finding, b: Finding) -> bool:
+    # True when two findings are the same thread: the same reviewer raising the same concern
+    # (see _same_concern). Tolerates the positional label churn and the line drift that defeat
+    # exact matching.
+    if str(a.get('name', '')) != str(b.get('name', '')):
+        return False
+    return _same_concern(a, b)
+
+
 def _prior_rejection(
         history: list[tuple[list[Finding], dict[str, str]]],
         finding: Finding) -> tuple[Finding, str] | None:
-    # The (prior finding, rejection reason) for a thread the implementor rejected in a past cycle
-    # that `finding` now re-raises, or None. This is the signal that escalates to the
-    # spec-authority adjudicator (Fix 1). Matched by stable thread identity, not the churning
-    # [Name-Label].
-    for findings, rejections in history:
+    # The (prior finding, rejection reason) for a concern the implementor rejected in a past
+    # cycle that `finding` now re-raises, or None. This is the signal that escalates to the
+    # spec-authority adjudicator (Fix 1). Matched by stable thread identity — the concern
+    # (file + description), not the churning [Name-Label] and not the reviewer's name: a
+    # stalemate is a stalemate whoever re-raises it. The newest rejection is returned first:
+    # it is the implementor's current position. A harness closure recorded in the history is
+    # not an implementor rejection, so it never feeds the adjudicator as a rejection reason.
+    for findings, rejections in reversed(history):
         for prior in findings:
-            if prior.get('name') != finding.get('name'):
-                continue
             pid = finding_id(prior)
-            if pid in rejections and _same_thread(prior, finding):
-                return prior, rejections[pid]
+            if pid not in rejections or not _same_concern(prior, finding):
+                continue
+            reason = rejections[pid]
+            if reason.startswith('Closed by the review harness:'):
+                continue
+            return prior, reason
     return None
 
 
@@ -1346,9 +1358,10 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
                 + resolve_loop_reviewers('review', None, registry))
     reviewers = [(n, b, i + 1) for i, (n, b, _) in enumerate(combined)]
     reviewer_numbers = {name: number for name, _body, number in reviewers}
-    # Each reviewer sees the past couple of cycles for ITS OWN findings, with the implementor's
-    # disposition of each (addressed, or rejected with the recorded reason) — not the full
-    # history and not the implementor's process.
+    # Each reviewer sees every past cycle for ITS OWN findings, with the implementor's
+    # disposition of each (addressed, or rejected with the recorded reason) — not the
+    # implementor's process. The block renders only the reviewer's own findings, so the cost
+    # grows with that reviewer's threads, not with the run's.
     prior_block_by_number: dict[int, str] = {}
     prior_labels_by_number: dict[int, set[str]] = {}
     full_history = review_history or []
@@ -1416,14 +1429,17 @@ async def _run_review_loop(
     # A cycle in which the thread is not refuted — or not raised at all — resets the count.
     refuted_last_cycle: list[tuple[Finding, str]] = []
     # Threads already escalated to the spec-authority adjudicator: (finding, verdict) pairs,
-    # verdict in {'close', 'mandate'}. The verdict is final per thread, matched by stable thread
-    # identity (not the churning label or the exact wording): a re-raised thread is never
-    # re-adjudicated — a mandated one stays binding (and stays open if re-rejected, to the
-    # cycle cap), a closed one stays closed.
+    # verdict in {'close', 'mandate'}. The verdict is final per thread, matched by concern
+    # identity (file + description — not the reviewer's name, the churning label, or the exact
+    # wording): a re-raise of the concern under any reviewer is never re-adjudicated — a
+    # mandated one stays binding (and stays open if re-rejected, to the cycle cap), a closed
+    # one stays closed.
     adjudicated: list[tuple[Finding, str]] = []
     # The past review cycles, for each re-reviewing reviewer: (that cycle's panel findings, the
-    # implementor's rejections recorded while repairing it, keyed by finding ID). Trimmed to
-    # REVIEW_HISTORY_CYCLES so a reviewer sees the past couple of cycles — not the full history.
+    # implementor's rejections recorded while repairing it, keyed by finding ID). Kept in full,
+    # not trimmed: the adjudication trigger must match a rejection from ANY past cycle (a
+    # stalemate by definition outlives a short window), and each reviewer's block renders only
+    # its own findings, so the prompt cost stays bounded by that reviewer's threads.
     review_history: list[tuple[list[Finding], dict[str, str]]] = []
     resolved_findings: list[Finding] = []
     resolved_ids: set[str] = set()
@@ -1547,6 +1563,11 @@ async def _run_review_loop(
             review_history=list(review_history), no_network=safe,
             reasoning_effort=effective_review_reasoning,
             spec_decisions=list(impl_ctx.spec_decisions))
+        # The panel's pre-consolidation findings. The adjudication trigger below matches the
+        # rejected-thread identity against them: consolidation keeps one [Name-Label] per
+        # merged group, which may be a reviewer's with no rejection on record, and the merged
+        # description may drift from both originals.
+        raw_panel = list(panel_findings)
         # FIX 2 (consolidation): collapse same-root-cause findings across reviewers before the
         # harness reconciles, critiques, and hands them to the implementor. This shrinks a panel
         # that re-states one issue under many [Name-Label]s to roughly one item per root cause,
@@ -1578,38 +1599,47 @@ async def _run_review_loop(
                 + ', '.join(sorted(closed_ids)))
         panel_findings = [
             f for f in panel_findings if finding_id(f) not in closed_ids]
-        # FIX 1 (adjudication): a finding the implementor rejected that the panel re-raises in a
-        # later cycle is a first-class stalemate (it ate the final hours of run-58). Escalate the
-        # thread ONCE to the spec-authority adjudicator (locked spec + the rejection reason + the
-        # re-raise) and take a binding verdict: CLOSE (the rejection is spec-grounded; drop the
-        # thread) or MANDATE (the spec requires the fix; the implementor must make it). Runs only
-        # on threads the two-cycle refutation closure did not already drop; the verdict is final
-        # (a thread is never re-adjudicated).
+        # FIX 1 (adjudication): a concern the implementor rejected that the panel re-raises in a
+        # later cycle is a first-class stalemate (it ate the final hours of run-58, and all of
+        # run-69). Escalate the thread ONCE to the spec-authority adjudicator (locked spec + the
+        # rejection reason + the re-raise) and take a binding verdict: CLOSE (the rejection is
+        # spec-grounded; drop the thread) or MANDATE (the spec requires the fix; the implementor
+        # must make it). Thread identity is the concern (file + description), not the reviewer's
+        # name and not the churning [Name-Label]: the adjudicator ruled on the concern against
+        # the contract, so a re-raise under a different reviewer is the same thread, and a
+        # verdict is final (a thread is never re-adjudicated). Runs only on threads the
+        # two-cycle refutation closure did not already drop.
         mandated: list[Finding] = []
         survivors: list[Finding] = []
         for f in panel_findings:
-            stored = next((v for prev_f, v in adjudicated if _same_thread(f, prev_f)),
+            stored = next((v for prev_f, v in adjudicated if _same_concern(f, prev_f)),
                           None)
             if stored is not None:
                 # The verdict is final per thread, so a re-raised thread is never re-adjudicated:
                 # a mandated one stays binding (and stays open if re-rejected); a closed one
                 # stays closed.
                 if stored == 'mandate':
-                    mandated.append(f)
+                    if not any(_same_concern(f, m) for m in mandated):
+                        mandated.append(f)
                     survivors.append(f)
                 else:
                     log(f'diff: dropping re-raised thread already closed by spec '
                         f'adjudication: {finding_id(f)}')
                 continue
-            prior = _prior_rejection(review_history, f)
+            # The escalation trigger matches against the RAW panel (pre-consolidation): the
+            # rejected thread's identity — the reviewer, file, and wording its rejection is
+            # recorded under — may not survive consolidation's label pick (run-69: the
+            # re-raise kept a co-reviewer's label, and the adjudicator never saw it).
+            raw = next((rf for rf in raw_panel if _same_concern(rf, f)), f)
+            prior = _prior_rejection(review_history, raw)
             if prior is None:
                 survivors.append(f)
                 continue
             orig, rejection_reason = prior
             verdict, adj_reason = await adjudicate_rejected_finding(
-                spec_text, orig, rejection_reason, f, model,
+                spec_text, orig, rejection_reason, raw, model,
                 spec_decisions=list(impl_ctx.spec_decisions))
-            adjudicated.append((f, verdict))
+            adjudicated.append((raw, verdict))
             if verdict == 'close':
                 closed_this_cycle.append(f)
                 closed_ids.add(finding_id(f))
@@ -1657,6 +1687,53 @@ async def _run_review_loop(
         # row stays closed even if the meta-reviewer still marks it open.
         if closed_ids:
             active = [f for f in active if finding_id(f) not in closed_ids]
+        # FIX 4 (adjudication of carried threads): the meta-reviewer carries prior findings
+        # forward without the panel re-raising them, so a rejected thread that stays open on
+        # carry-forward alone never reached the adjudication above, which scans only this
+        # cycle's panel (run-69: a rejected thread was carried open and re-rejected for nine
+        # cycles with the escape hatch structurally unreachable). A carried thread the
+        # implementor rejected is a stalemate by definition; escalate it the same way, once.
+        carried_ids = {finding_id(f) for f in meta.open_prior}
+        for f in list(active):
+            fid = finding_id(f)
+            if fid not in carried_ids or fid in current_ids:
+                continue
+            stored = next((v for prev_f, v in adjudicated if _same_concern(f, prev_f)),
+                          None)
+            if stored == 'mandate':
+                if not any(_same_concern(f, m) for m in mandated):
+                    mandated.append(f)
+                continue
+            if stored == 'close':
+                log(f'diff: dropping carried thread already closed by spec '
+                    f'adjudication: {fid}')
+                active.remove(f)
+                closed_this_cycle.append(f)
+                closed_ids.add(fid)
+                closed_reasons[fid] = (
+                    'Closed by the review harness: spec adjudication already upheld the '
+                    'rejection of this thread')
+                continue
+            prior = _prior_rejection(review_history, f)
+            if prior is None:
+                continue
+            orig, rejection_reason = prior
+            verdict, adj_reason = await adjudicate_rejected_finding(
+                spec_text, orig, rejection_reason, f, model,
+                spec_decisions=list(impl_ctx.spec_decisions))
+            adjudicated.append((f, verdict))
+            if verdict == 'close':
+                active.remove(f)
+                closed_this_cycle.append(f)
+                closed_ids.add(fid)
+                closed_reasons[fid] = (
+                    'Closed by the review harness: the implementor rejected this and it '
+                    f'stayed open on carry-forward; spec adjudication upheld the rejection — '
+                    f'{adj_reason}')
+            else:
+                log(f'diff: spec adjudication mandated a fix for carried finding {fid} '
+                    f'(rejected, carried open): {adj_reason}')
+                mandated.append(f)
         _sync_todo_findings(
             impl_ctx, panel_findings + meta.coverage_gaps, checks, active)
         if not active and _validation_passed(checks, safe, validation_allowed):
@@ -1707,7 +1784,6 @@ async def _run_review_loop(
             {key: reason for key, reason in impl_ctx.rejection_log.items()
              if rejected_before.get(key) != reason}
             | closed_rejections))
-        del review_history[:-REVIEW_HISTORY_CYCLES]
         previous = active
     return False, previous, []
 
