@@ -58,6 +58,31 @@ def test_print_help_compile_shows_compile_usage(capsys: Any) -> None:
     out = capsys.readouterr().out
     assert 'usage: marsha compile' in out
     assert '--optimize' in out
+    assert '--max-price USD' in out
+
+
+def test_max_price_is_available_on_every_model_subcommand() -> None:
+    argv = {
+        'compile': ['compile', 'spec.mrsh', '--max-price', '1.25'],
+        'review': ['review', '--max-price', '1.25'],
+        'refine': ['refine', 'spec.mrsh', '--max-price', '1.25'],
+        'diff': ['diff', 'spec.mrsh', '--max-price', '1.25'],
+    }
+    for command, command_argv in argv.items():
+        args = base.parser.parse_args(command_argv)
+        assert args.command == command
+        assert args.max_price == 1.25
+
+
+@pytest.mark.parametrize('value', ['0', '-1', 'nan', 'inf', 'not-a-price'])
+def test_max_price_must_be_positive_and_finite(value: str) -> None:
+    with pytest.raises(SystemExit):
+        base.parser.parse_args(['review', '--max-price', value])
+
+
+def test_diff_default_max_tool_failure_is_ten() -> None:
+    args = base.parser.parse_args(['diff', 'spec.mrsh'])
+    assert args.max_tool_failure == 10
 
 
 def test_print_help_unknown_topic_reports_and_lists(capsys: Any) -> None:
@@ -75,6 +100,22 @@ def test_run_help_returns_zero(capsys: Any) -> None:
 def test_run_help_topic_returns_zero(capsys: Any) -> None:
     assert base.run(['help', 'compile']) == 0
     assert 'usage: marsha compile' in capsys.readouterr().out
+
+
+def test_run_reports_price_limit_and_returns_failure(
+        monkeypatch: Any, capsys: Any) -> None:
+    from marsha.stats import PriceLimitExceeded
+
+    monkeypatch.setattr(base, '_setup_runtime', lambda *_args, **_kwargs: None)
+
+    async def hit_cap(_args: Any) -> int:
+        raise PriceLimitExceeded('test cap reached')
+
+    monkeypatch.setattr(base, 'run_review', hit_cap)
+    assert base.run(['review', '--max-price', '1']) == 1
+    output = capsys.readouterr().err
+    assert 'test cap reached' in output
+    assert 'Total cost:' in output
 
 
 def test_run_no_command_prints_help_and_returns_two(capsys: Any) -> None:
@@ -121,3 +162,50 @@ def test_install_sigint_handler_sets_handler() -> None:
         assert signal.getsignal(signal.SIGINT) is base._sigint_handler
     finally:
         signal.signal(signal.SIGINT, old)
+
+
+def test_diff_per_role_model_and_reasoning_flags() -> None:
+    args = base.parser.parse_args(
+        ['diff', 'spec.mrsh', '--impl-model', 'm1', '--review-model', 'm2',
+         '--impl-reasoning-effort', 'low', '--review-reasoning-effort', 'medium'])
+    assert args.impl_model == 'm1'
+    assert args.review_model == 'm2'
+    assert args.impl_reasoning_effort == 'low'
+    assert args.review_reasoning_effort == 'medium'
+    defaults = base.parser.parse_args(['diff', 'spec.mrsh'])
+    assert defaults.impl_model is None
+    assert defaults.review_model is None
+    assert defaults.impl_reasoning_effort is None
+    assert defaults.review_reasoning_effort is None
+    # The per-role flags belong to `diff` alone.
+    with pytest.raises(SystemExit):
+        base.parser.parse_args(['review', '--impl-model', 'm1'])
+
+
+def test_diff_per_role_resolvers_fall_back_to_standard_model() -> None:
+    from marsha import config
+
+    try:
+        # Unset per-role flags fall back to the standard model and the role defaults.
+        standard = config.resolve_model()
+        assert config.resolve_impl_model() == standard
+        assert config.resolve_review_model() == standard
+        assert config.resolve_impl_reasoning_effort() == 'xhigh'
+        assert config.resolve_review_reasoning_effort() == 'high'
+        assert not config.impl_model_is_pinned()
+        assert not config.review_model_is_pinned()
+        config.set_cli_impl_model('impl-m')
+        config.set_cli_review_model('review-m')
+        config.set_cli_impl_reasoning_effort('low')
+        config.set_cli_review_reasoning_effort('medium')
+        assert config.resolve_impl_model() == 'impl-m'
+        assert config.resolve_review_model() == 'review-m'
+        assert config.resolve_impl_reasoning_effort() == 'low'
+        assert config.resolve_review_reasoning_effort() == 'medium'
+        assert config.impl_model_is_pinned()
+        assert config.review_model_is_pinned()
+    finally:
+        config.set_cli_impl_model(None)
+        config.set_cli_review_model(None)
+        config.set_cli_impl_reasoning_effort(None)
+        config.set_cli_review_reasoning_effort(None)

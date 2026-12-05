@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import signal
 import sys
 import tempfile
@@ -12,17 +13,22 @@ from typing import Any, NoReturn, cast
 
 from marsha import backends
 from marsha.config import (resolve_model, resolve_provider, resolve_api_base, is_local_backend,
-                           set_cli_api_base, set_cli_model, set_cli_provider)
+                           resolve_impl_model, resolve_review_model,
+                           set_cli_api_base, set_cli_model, set_cli_provider,
+                           set_cli_impl_model, set_cli_review_model,
+                           set_cli_impl_reasoning_effort, set_cli_review_reasoning_effort)
 from marsha.config_cli import run_config
 from marsha.context import discover_models
 from marsha.model_match import apply_available_models
 from marsha import log
 from marsha.llm import generate_code, review_and_fix
 from marsha.llm_client import create_client, set_client
+from marsha.diff import run_diff
 from marsha.meta import MarshaMeta
 from marsha.refine import run_refine
 from marsha.review import run_review
-from marsha.stats import stats
+from marsha.stats import (PriceLimitExceeded, begin_invocation, format_cost,
+                          ensure_price_limit, stats)
 from marsha.utils import read_file, copy_file, copy_tree, prettify_time_delta, write_composed
 
 # Parse the input arguments. Subcommands hang off `marsha <command>`; the
@@ -34,6 +40,28 @@ parser = argparse.ArgumentParser(
 )
 sub = parser.add_subparsers(
     dest='command', title='commands', metavar='COMMAND')
+
+
+def _positive_price(value: str) -> float:
+    try:
+        price = float(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(
+            'must be a positive finite dollar amount') from e
+    if not math.isfinite(price) or price <= 0:
+        raise argparse.ArgumentTypeError(
+            'must be a positive finite dollar amount')
+    return price
+
+
+def _add_max_price_argument(command_parser: argparse.ArgumentParser) -> None:
+    command_parser.add_argument(
+        '--max-price', type=_positive_price, metavar='USD',
+        help='Stop before another model request when estimated cumulative spend reaches this '
+             'amount in USD. The request that crosses the cap completes; in-flight requests '
+             'cannot be interrupted.')
+
+
 compile_parser = sub.add_parser(
     'compile',
     help='Compile a .mrsh definition into generated code and a test suite.')
@@ -84,6 +112,7 @@ compile_parser.add_argument('--model',
 compile_parser.add_argument('--provider',
                             choices=['openai', 'anthropic'],
                             help='LLM provider to use: openai (default; any OpenAI-compatible API) or anthropic (Claude)')
+_add_max_price_argument(compile_parser)
 
 help_parser = sub.add_parser(
     'help',
@@ -145,6 +174,7 @@ review_parser.add_argument('--model',
                            help='Model to use for the review.')
 review_parser.add_argument('--provider', choices=['openai', 'anthropic'],
                            help='LLM provider: openai (default) or anthropic (Claude).')
+_add_max_price_argument(review_parser)
 refine_parser = sub.add_parser(
     'refine',
     help='Interactively resolve the ambiguities in a spec (.mrsh, GitHub issue, or Linear ticket) and lock it down before implementation.')
@@ -205,6 +235,83 @@ config_unset_parser = config_sub.add_parser(
     help='Remove a key from the config file.')
 config_unset_parser.add_argument(
     'key', help='The config key to remove; see `marsha config list` for the supported keys.')
+_add_max_price_argument(refine_parser)
+diff_parser = sub.add_parser(
+    'diff',
+    help='Implement a design-locked spec (.mrsh, GitHub issue, or Linear ticket) in the '
+    'current Git repository, with a validation and a review gate before committing.')
+diff_parser.add_argument('source', nargs='?', default=None,
+                         help='A *.mrsh file to implement. Mutually exclusive with '
+                         '--issue and --linear.')
+diff_parser.add_argument('--issue', default=None,
+                         help='A GitHub issue to implement: a number (219), owner/repo#219, '
+                         'or an issue URL (needs the gh CLI; run inside its '
+                         'repository). Mutually exclusive with the positional path and '
+                         '--linear.')
+diff_parser.add_argument('--linear', default=None,
+                         help='A Linear ticket to implement by name (needs the linear CLI; '
+                         'run inside a git repository). Mutually exclusive with the '
+                         'positional path and --issue.')
+diff_parser.add_argument('--review-cycles', type=int, default=30, metavar='N',
+                         help='Complete validation/review/meta-review/repair iterations (N >= 0). '
+                         'The run stops clean only when findings are closed and validation passes. '
+                         '0 skips code review but still runs validation. Default: 30.')
+diff_parser.add_argument('--max-tool-failure', type=int, default=10, metavar='N',
+                         help='Consecutive failed tool invocations before the implementor is '
+                              'interrupted (N >= 1); a command that runs but reports failing '
+                              'tests is validation feedback, not a failure. Default: 10.')
+diff_parser.add_argument('--safe', action='store_true',
+                         help='Restricted mode: no network, no dependency installation, no '
+                         'destructive git operations, and no automatic commit (a '
+                         'successful run leaves its edits uncommitted and skips the PR '
+                         'proposal).')
+diff_parser.add_argument('--no-pr', action='store_true',
+                         help='Keep the interactive PR proposal (accept/reject and the '
+                         'refine loop) and do nothing else with the PR: no push, no PR '
+                         'creation, no CI watching. Default (flag absent): after a clean '
+                         'review gate the branch is pushed, the PR is created '
+                         'automatically, and the branch CI is polled, with failed runs '
+                         'fed back as bounded fix rounds until green.')
+diff_parser.add_argument('--target', default='python',
+                         help='Target language (for runtime setup; the implementation follows '
+                         'the repository\'s own conventions). Default: python.')
+diff_parser.add_argument('--target-version', default=None,
+                         help='Target language version (for runtime setup).')
+diff_parser.add_argument('-d', '--debug', action='store_true',
+                         help='Turn on debug logging')
+diff_parser.add_argument('--trace', action='store_true',
+                         help='Live progress trace to stderr. Implies -d.')
+diff_parser.add_argument('--trace-full', action='store_true',
+                         help='As --trace, but also dump full prompts/responses.')
+diff_parser.add_argument('--model',
+                         help='Model to use for the analysis, implementation, and review. '
+                              'When --impl-model / --review-model are given they override this '
+                              'for their respective role.')
+diff_parser.add_argument('--impl-model',
+                         help='Model for the implementor (the agent that writes and repairs the '
+                              'code). Defaults to --model.')
+diff_parser.add_argument('--review-model',
+                         help='Model for the review panel and its critic (the reviewers of the '
+                              'implementor\'s work). Defaults to --model.')
+diff_parser.add_argument('--impl-reasoning-effort',
+                         choices=['none', 'low', 'medium',
+                                  'high', 'xhigh', 'max'],
+                         default=None,
+                         help='Reasoning effort for the implementor LLM calls. Higher is more '
+                              'thorough but slower. GPT-6-luna accepts none/low/medium/high/'
+                              'xhigh (it rejects max). Default: xhigh.')
+diff_parser.add_argument('--review-reasoning-effort',
+                         choices=['none', 'low', 'medium',
+                                  'high', 'xhigh', 'max'],
+                         default=None,
+                         help='Reasoning effort for the review panel/critic LLM calls. Higher is '
+                              'more thorough but slower. GPT-6 accepts none/low/medium/high/'
+                              'xhigh/max. Default: high.')
+diff_parser.add_argument('--provider', choices=['openai', 'anthropic'],
+                         help='LLM provider: openai (default) or anthropic (Claude).')
+diff_parser.add_argument('--api-base',
+                         help='OpenAI-compatible API base URL for the LLM.')
+_add_max_price_argument(diff_parser)
 
 
 def _normalize_argv(argv: list[str]) -> tuple[list[str], bool]:
@@ -212,7 +319,7 @@ def _normalize_argv(argv: list[str]) -> tuple[list[str], bool]:
     # `marsha compile <source> [flags]`. `compile`/`help` are real
     # subcommands; a top-level -h/--help shows the subcommand overview.
     if not argv or argv[0] in ('compile', 'help', 'review', 'refine', 'config',
-                               '-h', '--help'):
+                               'diff', '-h', '--help'):
         return argv, False
     return ['compile'] + argv, True
 
@@ -227,21 +334,26 @@ def print_help(topic: str | None) -> None:
         '  compile   Compile a .mrsh definition into generated code and a\n'
         '            test suite. Example: marsha compile your.mrsh\n'
         '            Key flags: -t/--target, -a/--attempts, --optimize,\n'
-        '            --model, --provider, --api-base, -d/--debug, --trace.\n'
+        '            --model, --provider, --api-base, --max-price, --trace.\n'
         '\n'
         '  review    Review a branch diff against the default branch with the\n'
         '            review personas. Example: marsha review --pr 123\n'
-        '            Key flags: --pr, --linear, --post-review, --personas.\n'
+        '            Key flags: --pr, --linear, --post-review, --personas, --max-price.\n'
         '\n'
         '  refine    Interactively resolve the ambiguities in a spec (.mrsh, GitHub\n'
         '            issue, or Linear ticket) and lock it down before implementation.\n'
         '            Example: marsha refine spec.mrsh or marsha refine --issue 218\n'
-        '            Key flags: --issue, --linear, --check, --dry-run.\n'
+        '            Key flags: --issue, --linear, --check, --dry-run, --max-price.\n'
         '\n'
         '  config    Inspect and edit the user config file: list the values currently\n'
         '            set and every supported key (with defaults), and set or unset keys.\n'
         '            Example: marsha config list, marsha config set model gpt-5\n'
         '            Actions: list, set (add), unset (remove).\n'
+        '  diff      Implement a design-locked spec (.mrsh, GitHub issue, or Linear\n'
+        '            ticket) in the current Git repository, with a validation and a\n'
+        '            review gate before committing. Example: marsha diff spec.mrsh\n'
+        '            Key flags: --issue, --linear, --review-cycles, --safe, --no-pr,\n'
+        '            --max-price.\n'
         '\n'
         '  help      Show this overview, or detailed help for a subcommand.\n'
         '            Example: marsha help compile\n'
@@ -252,10 +364,10 @@ def print_help(topic: str | None) -> None:
     )
     if topic is None:
         print(overview)
-    elif topic in ('compile', 'help', 'review', 'refine', 'config'):
+    elif topic in ('compile', 'help', 'review', 'refine', 'config', 'diff'):
         submap = {'compile': compile_parser, 'help': help_parser,
                   'review': review_parser, 'refine': refine_parser,
-                  'config': config_parser}
+                  'config': config_parser, 'diff': diff_parser}
         print(submap[topic].format_help())
     else:
         print(f'Unknown command: {topic}', file=sys.stderr)
@@ -289,29 +401,40 @@ def run(argv: list[str] | None = None) -> int:
     if args.command == 'help':
         print_help(args.topic)
         return 0
-    if args.command == 'review':
-        _setup_runtime(args, require_toolchain=False)
-        return asyncio.run(run_review(args))
-    if args.command == 'refine':
-        # The interactive chat drives a live transcript; the per-call progress heartbeat would
-        # clobber it, so it is off by default there (still available via --trace). Headless
-        # `refine --check` (like compile and review) keeps it on.
-        log.set_progress(args.check)
-        _setup_runtime(args, require_toolchain=False)
-        return asyncio.run(run_refine(args))
-    if args.command == 'config':
-        # No _setup_runtime: managing the config file is local file I/O and must work without
-        # an LLM endpoint, API key, or target toolchain.
-        if args.config_action is None:
-            config_parser.print_help(sys.stderr)
+    begin_invocation(getattr(args, 'max_price', None))
+    try:
+        if args.command == 'review':
+            _setup_runtime(args, require_toolchain=False)
+            return asyncio.run(run_review(args))
+        if args.command == 'refine':
+            # The interactive chat drives a live transcript; the per-call progress heartbeat would
+            # clobber it, so it is off by default there (still available via --trace). Headless
+            # `refine --check` (like compile and review) keeps it on.
+            log.set_progress(args.check)
+            _setup_runtime(args, require_toolchain=False)
+            return asyncio.run(run_refine(args))
+        if args.command == 'config':
+            # No _setup_runtime: managing the config file is local file I/O and must work without
+            # an LLM endpoint, API key, or target toolchain.
+            if args.config_action is None:
+                config_parser.print_help(sys.stderr)
+                return 2
+            return run_config(args)
+        if args.command == 'diff':
+            # Like compile and review this is a long headless run (the brief PR-proposal prompt at
+            # the end is on stdout; the progress heartbeat is on stderr, so they do not collide).
+            _setup_runtime(args, require_toolchain=False)
+            return asyncio.run(run_diff(args))
+        if args.command != 'compile':
+            parser.print_help(sys.stderr)
             return 2
-        return run_config(args)
-    if args.command != 'compile':
-        parser.print_help(sys.stderr)
-        return 2
-    _setup_runtime(args)
-    asyncio.run(main(args))
-    return 0
+        _setup_runtime(args)
+        asyncio.run(main(args))
+        return 0
+    except PriceLimitExceeded as error:
+        print(f'error: {error}', file=sys.stderr)
+        print(format_cost(), file=sys.stderr)
+        return 1
 
 
 def _setup_runtime(args: Any, require_toolchain: bool = True) -> None:
@@ -328,6 +451,14 @@ def _setup_runtime(args: Any, require_toolchain: bool = True) -> None:
     set_cli_model(args.model)
     set_cli_provider(args.provider)
     set_cli_api_base(args.api_base)
+    # Per-role overrides (only `diff` defines them; the others leave them unset and inherit the
+    # standard model). An explicitly chosen per-role model is pinned (never remapped), matching
+    # --model's semantics.
+    set_cli_impl_model(getattr(args, 'impl_model', None))
+    set_cli_review_model(getattr(args, 'review_model', None))
+    set_cli_impl_reasoning_effort(getattr(args, 'impl_reasoning_effort', None))
+    set_cli_review_reasoning_effort(
+        getattr(args, 'review_reasoning_effort', None))
     client = create_client(args.api_base)
     set_client(client)
     # On a local/OpenAI-compatible server the requested model name is ignored
@@ -338,6 +469,13 @@ def _setup_runtime(args: Any, require_toolchain: bool = True) -> None:
     if is_local_backend():
         for note in apply_available_models(discover_models(resolve_api_base())):
             print(f'Note: {note}')
+    # Validate the resolved model before a subcommand starts doing repository or spec work. The
+    # mapper repeats this check for fallback models and immediately before every later request.
+    ensure_price_limit(resolve_model())
+    # An explicitly chosen per-role model (diff) is pinned and used as-is, so validate it too;
+    # the resolvers fall back to the standard model when the role is not chosen.
+    ensure_price_limit(resolve_impl_model())
+    ensure_price_limit(resolve_review_model())
     # Bind the target-language backend (--target) and verify its toolchain.
     target = backends.select(args.target)
     if require_toolchain and not target.toolchain_ok():
