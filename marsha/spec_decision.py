@@ -8,7 +8,8 @@ details are being written. The ``$ spec-decision`` sub-command (wired in
 named persona file kept out of the reviewer registry). She reviews the work
 done so far in the working tree and returns a binding interpretation of the
 locked spec: a decision on the way forward, biased toward the less complicated
-and more easily extensible path.
+and more easily extensible path — and, between comparable options, toward the
+one the type system enforces over the one that holds only by convention.
 
 A recorded decision is part of the contract from then on: the implementor, the
 review panel, the focused review-request, and the spec adjudicator all work

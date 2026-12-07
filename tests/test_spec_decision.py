@@ -28,6 +28,10 @@ def test_principal_persona_file_loads() -> None:
     assert 'less complicated' in body
     assert 'more easily extensible' in body
     assert 'long-term maintainability' in body
+    # Between comparable options, Margaret favors the type system over convention:
+    # a standardized interface that composes over one-off patches that drift.
+    assert 'type system' in body
+    assert 'by convention' in body
 
 
 def test_stage_contract_names_payload_labels_and_terminal() -> None:
