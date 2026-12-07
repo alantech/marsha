@@ -2278,7 +2278,8 @@ async def _per_persona_critique(reviewers: list[tuple[str, str, int]],
         base_evidence = list(group[0].get('evidence') or [])
         base_sources = list(group[0].get('sources') or [])
         # A finding the reviewer re-states (defends) carries the critic's refutation, so the
-        # review loop can close a thread the critic refutes two cycles in a row.
+        # review loop can pair it with the thread's earlier refutations and close the thread
+        # when the critic refutes the re-raise.
         refutations = parse_refutations(refutation)
         for f in revised:
             f['evidence'] = list(f.get('evidence') or []) + base_evidence

@@ -819,10 +819,11 @@ def _validation_summary(checks: list[ValidationCheck], safe: bool,
 
 
 def _closed_findings_block(findings: list[Finding]) -> str:
-    # Findings the critic refuted two cycles in a row: the harness closed them, and they must
-    # not be implemented. The implementor sees each one with the critic's refutation, so it
-    # stops patching a target the review side has already dismissed instead of treating the
-    # missing todo item as a silent skip.
+    # Findings the harness closed this cycle (the critic refuted the thread in an earlier
+    # cycle and again this one, or spec adjudication upheld the implementor's rejection):
+    # they must not be implemented. The implementor sees each one with the critic's
+    # refutation, when there is one, so it stops patching a target the review side has
+    # already dismissed instead of treating the missing todo item as a silent skip.
     lines: list[str] = []
     for f in findings:
         location = f' {f["location"]}' if f['location'] else ''
@@ -831,7 +832,8 @@ def _closed_findings_block(findings: list[Finding]) -> str:
         refutation = str(f.get('refutation', '')).strip()
         if refutation:
             lines.append(
-                f'  Closed because the critic refuted it two cycles in a row: {refutation}')
+                '  Closed: the critic refuted it in an earlier cycle and again '
+                f'this cycle: {refutation}')
     lines.append(
         'Do not implement changes for these closed findings; they are not on your todo list. '
         'They will not be raised again while the critic keeps refuting them.')
@@ -1421,13 +1423,17 @@ async def _run_review_loop(
     effective_impl_reasoning = impl_reasoning or DEFAULT_IMPL_REASONING_EFFORT
     effective_review_reasoning = review_reasoning or REVIEW_REASONING_EFFORT
     previous: list[Finding] = []
-    # The critic's refutations from the previous cycle, as (finding, reason) pairs, matched by
-    # stable thread identity (reviewer + file + description) rather than the churning [Name-Label].
-    # A thread the critic refutes in two consecutive cycles is closed by the harness: the panel
-    # re-asserts it and the critic refutes it again, so the thread is not converging, and it is
+    # Every critic refutation so far, as (finding, reason) pairs, matched by concern identity
+    # (file + description — not the reviewer's name or the churning [Name-Label]): a thread the
+    # critic refutes this cycle that was refuted in ANY earlier cycle is closed by the harness.
+    # The panel re-asserted the thread against the current code and the critic refuted it again
+    # after its own tool-grounded re-investigation, so the thread is not converging, and it is
     # dropped from the actionable set (it no longer reaches the implementor or the meta-reviewer).
-    # A cycle in which the thread is not refuted — or not raised at all — resets the count.
-    refuted_last_cycle: list[tuple[Finding, str]] = []
+    # A gap between the refutations resets nothing: a re-raise after a refutation is supposed
+    # to carry new grounding, and the fresh refutation says it does not. One refutation never
+    # closes by itself: the first one is recorded here, leaves the thread open, and shows in
+    # the reviewer's history, so a re-raise without new grounding is a flag, not a stalemate.
+    refuted_ever: list[tuple[Finding, str]] = []
     # Threads already escalated to the spec-authority adjudicator: (finding, verdict) pairs,
     # verdict in {'close', 'mandate'}. The verdict is final per thread, matched by concern
     # identity (file + description — not the reviewer's name, the churning label, or the exact
@@ -1576,27 +1582,59 @@ async def _run_review_loop(
         panel_findings = await _consolidate_panel_findings(
             panel_findings, model, review_reasoning=effective_review_reasoning,
             debug=debug)
-        # FIX 3 (closure, thread-identity keyed): close a thread the critic refutes in two
-        # consecutive cycles, matched by stable identity (reviewer + file + description) rather
-        # than the churning [Name-Label] — under positional label churn the old finding-id rule
-        # could never fire. A closed finding is dropped from the actionable set (no todo item, no
-        # meta-reviewer input) but stays in this cycle's reviewer history with its closure reason,
-        # so the reviewer that raised it sees why it was closed.
+        # FIX 3 (closure, concern-identity keyed): close a thread the critic refutes this
+        # cycle that the critic also refuted in ANY earlier cycle, matched by stable concern
+        # identity (file + description) rather than the churning [Name-Label] or the
+        # reviewer's name. The refutations are read from the RAW panel (pre-consolidation):
+        # consolidation builds fresh finding dicts that drop the refutation field, so the
+        # post-consolidation panel never showed a refuted thread (run-70: seven critic
+        # refutations, zero closures). The fresh refutation is against the current re-raise —
+        # the critic re-investigated the thread with tools this cycle — and the earlier one
+        # shows the thread was contested and not converging; a silent cycle in between resets
+        # nothing. A closed finding is dropped from the actionable set (no todo item, no
+        # meta-reviewer input) but stays in this cycle's reviewer history with its closure
+        # reason, so the reviewer that raised it sees why it was closed.
         refuted_this_cycle = [
-            (f, str(f['refutation']).strip()) for f in panel_findings
-            if f.get('refutation')]
+            (f, str(f.get('refutation', '') or '').strip()) for f in raw_panel
+            if str(f.get('refutation', '') or '').strip()]
         closed_this_cycle: list[Finding] = []
         closed_reasons: dict[str, str] = {}
+        closed_ids: set[str] = set()
         for f, reason in refuted_this_cycle:
-            if any(_same_thread(f, prev_f) for prev_f, _ in refuted_last_cycle):
-                closed_this_cycle.append(f)
-                closed_reasons[finding_id(f)] = (
-                    f'Closed by the review harness: refuted two cycles in a row — {reason}')
-        closed_ids = {finding_id(f) for f in closed_this_cycle}
-        refuted_last_cycle = refuted_this_cycle
+            earlier = next(((pf, pr) for pf, pr in refuted_ever
+                            if _same_concern(f, pf)), None)
+            if earlier is None:
+                continue
+            _, prior_reason = earlier
+            # The raw finding may have consolidated under another reviewer's [Name-Label], or
+            # been dropped by the consolidation pass: close the consolidated counterpart when
+            # there is one, and the raw finding itself otherwise.
+            target = next((cf for cf in panel_findings
+                           if _same_concern(cf, f)), f)
+            if finding_id(target) in closed_ids:
+                continue
+            closed_this_cycle.append(target)
+            closed_ids.add(finding_id(target))
+            closed_reasons[finding_id(target)] = (
+                'Closed by the review harness: the critic refuted this thread in an earlier '
+                f'cycle ("{prior_reason}") and refuted its re-raise this cycle '
+                f'("{reason}")')
+            # The implementor's closed block renders the refutation from the finding; the fresh
+            # one is the one that dismisses the current code.
+            target['refutation'] = reason
+        # A refuted finding that stays open (first refutation on record) carries its
+        # refutation into this cycle's reviewer history, so the reviewer that raised it sees
+        # it was refuted, and that a re-raise must come with new grounding.
+        for f, reason in refuted_this_cycle:
+            if any(_same_concern(f, cf) for cf in closed_this_cycle):
+                continue
+            target = next((cf for cf in panel_findings
+                           if _same_concern(cf, f)), f)
+            target['refutation'] = reason
+        refuted_ever.extend(refuted_this_cycle)
         if closed_ids:
-            log('diff: closed finding thread(s) refuted two cycles in a row: '
-                + ', '.join(sorted(closed_ids)))
+            log('diff: closed finding thread(s) refuted in an earlier cycle and again '
+                'this cycle: ' + ', '.join(sorted(closed_ids)))
         panel_findings = [
             f for f in panel_findings if finding_id(f) not in closed_ids]
         # FIX 1 (adjudication): a concern the implementor rejected that the panel re-raises in a
@@ -1608,7 +1646,7 @@ async def _run_review_loop(
         # name and not the churning [Name-Label]: the adjudicator ruled on the concern against
         # the contract, so a re-raise under a different reviewer is the same thread, and a
         # verdict is final (a thread is never re-adjudicated). Runs only on threads the
-        # two-cycle refutation closure did not already drop.
+        # refutation closure above did not already drop.
         mandated: list[Finding] = []
         survivors: list[Finding] = []
         for f in panel_findings:
@@ -1683,8 +1721,8 @@ async def _run_review_loop(
                 resolved_ids.add(key)
         active = _merge_findings_by_id(
             meta.open_prior + current + meta.coverage_gaps)
-        # The closure outranks the meta-reviewer: a thread the critic refutes two cycles in a
-        # row stays closed even if the meta-reviewer still marks it open.
+        # The closure outranks the meta-reviewer: a thread the critic refuted in an earlier
+        # cycle and again this one stays closed even if the meta-reviewer still marks it open.
         if closed_ids:
             active = [f for f in active if finding_id(f) not in closed_ids]
         # FIX 4 (adjudication of carried threads): the meta-reviewer carries prior findings
@@ -1776,7 +1814,7 @@ async def _run_review_loop(
         # item reopens with the rejection visible to the implementor. A closed finding is kept
         # in the cycle's findings with its closure as the disposition, so the reviewer that
         # raised it sees it was closed (and why), not merely that it vanished.
-        # The closure reason (two-cycle refutation or spec adjudication) is recorded per finding,
+        # The closure reason (refutation or spec adjudication) is recorded per finding,
         # so the reviewer that raised it sees WHY it was closed, not merely that it vanished.
         closed_rejections = {fid: closed_reasons[fid] for fid in closed_ids}
         review_history.append((

@@ -612,8 +612,9 @@ def test_cycle_fix_request_carries_findings_and_validation_evidence() -> None:
 
 
 def test_cycle_fix_request_shows_closed_findings() -> None:
-    # Findings the critic refuted two cycles in a row are shown to the implementor as
-    # closed (with the critic's refutation), separately from the findings it should fix.
+    # Findings the harness closed this cycle are shown to the implementor as closed (with
+    # the critic's refutation, when there is one), separately from the findings it should
+    # fix.
     finding: Finding = {
         'name': 'n', 'label': 'A1', 'severity': 'MAJOR',
         'location': 'a.py:1', 'desc': 'fix this',
@@ -862,26 +863,42 @@ def test_review_loop_closure_tells_implementor_and_reviewer() -> None:
         '[tool:ci-review-findings]')[1].split('[/tool:ci-review-findings]')[0]
     assert 'a still-open finding' in actionable
     assert 'the aliased Result bypasses error handling' not in actionable
-    # The reviewer's next pass sees the closure in its history, with the reason.
+    # The reviewer's next pass sees the closure in its history, with the reason quoting
+    # both refutations (the earlier one and the fresh one).
     history = panel.await_args_list[2].kwargs['review_history']
     cycle2_findings, cycle2_rejections = history[1]
     assert any(f.get('name') == 'Sage' and f.get('label') == 'A1'
                for f in cycle2_findings)
     assert cycle2_rejections['Sage-A1'].startswith('Closed by the review harness:')
-    assert 'refuted two cycles in a row' in cycle2_rejections['Sage-A1']
+    assert 'refuted this thread in an earlier cycle' in cycle2_rejections['Sage-A1']
+    assert 'refuted its re-raise this cycle' in cycle2_rejections['Sage-A1']
+    # The FIRST refutation is visible to the reviewer from the next cycle on: the cycle-1
+    # history entry carries it, so the history block notes the refutation and demands new
+    # grounding for a re-raise.
+    cycle1_findings, _ = history[0]
+    sage1 = [f for f in cycle1_findings if f.get('name') == 'Sage']
+    assert sage1 and sage1[0].get('refutation') == (
+        'the alias is a plain type alias at src/core.py:4')
 
 
-def test_review_loop_refutation_count_resets_when_not_consecutive() -> None:
-    # Refutations only close a thread when they are consecutive: a cycle in which the critic
-    # does not refute the finding resets the count, so two refutations a cycle apart leave
-    # the finding open until two back-to-back refutations finally close it.
+def test_review_loop_refutation_persists_across_silent_cycle() -> None:
+    # A refutation is kept across ALL review cycles, not just the previous one: a cycle in
+    # which the critic does not refute the thread does not reset the record, so a thread
+    # refuted in cycle 1 and again in cycle 3 — a silent cycle between — closes in cycle 3.
+    # (Run-70: Garrick's error-path thread was refuted four times across silent gaps and
+    # never closed under the old consecutive-only rule.)
     from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    def open_finding() -> Finding:
+        return {'name': 'Cleo', 'label': 'C2', 'severity': 'MAJOR',
+                'location': 'src/other.py:7', 'desc': 'a still-open finding',
+                'support': ''}
 
     panel = AsyncMock(side_effect=[
         [_refuted_sage_finding()],
         [_plain_sage_finding()],
-        [_refuted_sage_finding()],
-        [_refuted_sage_finding()]])
+        [_refuted_sage_finding(), open_finding()],
+        []])
     meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
     repair_requests: list[str] = []
 
@@ -909,10 +926,130 @@ def test_review_loop_refutation_count_resets_when_not_consecutive() -> None:
 
     assert clean and remaining == [] and final_checks == checks
     assert panel.await_count == 4
-    assert len(repair_requests) == 3  # cycles 1-3 stayed open; cycle 4 closed and finished
-    for request in repair_requests:
+    # Cycles 1-3 stayed open; cycle 4 is clean and finished.
+    assert len(repair_requests) == 3
+    # Cycles 1-2: the thread is actionable (first refutation; then the silent cycle).
+    for request in repair_requests[:2]:
         assert 'closed by the review harness' not in request
         assert 'the aliased Result bypasses error handling' in request
+    # Cycle 3: the thread closes (refuted in cycle 1 and again now) while the open finding
+    # is repaired: the implementor is told why and told not to work the closed thread.
+    assert 'closed by the review harness' in repair_requests[2]
+    assert 'the alias is a plain type alias at src/core.py:4' in repair_requests[2]
+    assert 'Do not implement changes for these closed findings' in repair_requests[2]
+    actionable = repair_requests[2].split(
+        '[tool:ci-review-findings]')[1].split('[/tool:ci-review-findings]')[0]
+    assert 'a still-open finding' in actionable
+    assert 'the aliased Result bypasses error handling' not in actionable
+    # The closure is recorded in cycle 3's history entry, quoting the earlier refutation
+    # (from cycle 1, across the silent cycle 2) and the fresh one.
+    history = panel.await_args_list[3].kwargs['review_history']
+    cycle3_findings, cycle3_rejections = history[2]
+    assert any(f.get('name') == 'Sage' for f in cycle3_findings)
+    assert cycle3_rejections['Sage-A1'].startswith(
+        'Closed by the review harness:')
+    assert 'refuted this thread in an earlier cycle' in cycle3_rejections['Sage-A1']
+    assert 'refuted its re-raise this cycle' in cycle3_rejections['Sage-A1']
+    # The cycle-1 entry carries the first refutation (the reviewer-note data), and the
+    # silent cycle-2 entry does not erase it from the record.
+    cycle1_findings, _ = history[0]
+    sage1 = [f for f in cycle1_findings if f.get('name') == 'Sage']
+    assert sage1 and sage1[0].get('refutation') == (
+        'the alias is a plain type alias at src/core.py:4')
+
+
+def test_review_loop_closes_refutation_surviving_consolidation() -> None:
+    # Run-70 bug: consolidation builds fresh finding dicts that drop the refutation field
+    # (and keep one [Name-Label] per merged group, which may be a co-reviewer's), so the
+    # post-consolidation panel never showed a refuted thread and the closure never fired.
+    # The closure must read the refutations from the RAW panel, match by concern, and record
+    # the closure under the consolidated finding's [Name-Label].
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    def consolidated() -> Finding:
+        return {'name': 'Cleo', 'label': 'B9', 'severity': 'MAJOR',
+                'location': 'src/core.py:10',
+                'desc': 'the aliased Result bypasses error handling', 'support': ''}
+
+    def open_finding() -> Finding:
+        return {'name': 'Cleo', 'label': 'C2', 'severity': 'MAJOR',
+                'location': 'src/other.py:7', 'desc': 'a still-open finding',
+                'support': ''}
+
+    async def consolidator(findings: list[Finding], model: str, *,
+                           review_reasoning: str | None = None,
+                           debug: bool = False) -> list[Finding]:
+        # The refuted thread consolidates under a co-reviewer's label as a FRESH dict with no
+        # refutation field (the run-70 shape); anything else passes through.
+        out: list[Finding] = []
+        for f in findings:
+            out.append(consolidated()
+                       if 'bypasses error handling' in f.get('desc', '') else f)
+        return out
+
+    panel = AsyncMock(side_effect=[
+        [_refuted_sage_finding()],
+        [_refuted_sage_finding(), open_finding()],
+        []])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        repair_requests.append(request)
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, '_consolidate_panel_findings', new=consolidator), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 3))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 3
+    # c1 repaired the refuted thread; c2 closed it and repaired the open finding.
+    assert len(repair_requests) == 2
+    # Cycle 1: the consolidated (refutation-less) finding is actionable, and the first
+    # refutation does not close it.
+    assert 'the aliased Result bypasses error handling' in repair_requests[0]
+    assert 'closed by the review harness' not in repair_requests[0]
+    # Cycle 2: the thread closes on the fresh refutation (the earlier one survived the
+    # consolidation and the label swap), while the open finding is repaired.
+    assert 'closed by the review harness' in repair_requests[1]
+    assert 'the alias is a plain type alias at src/core.py:4' in repair_requests[1]
+    assert 'Do not implement changes for these closed findings' in repair_requests[1]
+    actionable = repair_requests[1].split(
+        '[tool:ci-review-findings]')[1].split('[/tool:ci-review-findings]')[0]
+    assert 'a still-open finding' in actionable
+    assert 'the aliased Result bypasses error handling' not in actionable
+    history = panel.await_args_list[2].kwargs['review_history']
+    cycle1_findings, _ = history[0]
+    cleo1 = [f for f in cycle1_findings if f.get('name') == 'Cleo']
+    # The first refutation survives consolidation into the cycle-1 history entry, so the
+    # reviewer sees it from cycle 2 on, with the re-ground-it-or-let-it-stand note.
+    assert cleo1 and cleo1[0].get('refutation') == (
+        'the alias is a plain type alias at src/core.py:4')
+    cycle2_findings, cycle2_rejections = history[1]
+    # The closure is recorded under the CONSOLIDATED label, quoting both refutations.
+    assert 'Cleo-B9' in cycle2_rejections
+    assert cycle2_rejections['Cleo-B9'].startswith(
+        'Closed by the review harness:')
+    assert 'refuted this thread in an earlier cycle' in cycle2_rejections['Cleo-B9']
+    assert 'refuted its re-raise this cycle' in cycle2_rejections['Cleo-B9']
+    assert any(f.get('name') == 'Cleo' and f.get('label') == 'B9'
+               for f in cycle2_findings)
 
 
 def test_reviewer_history_block_shows_state_and_dispositions() -> None:
@@ -994,11 +1131,14 @@ def test_reviewer_history_block_shows_harness_closure() -> None:
     # sees that the finding never reached the implementor, with the closure reason.
     f: Finding = {'name': 'Cleo', 'label': 'A12', 'severity': 'MAJOR',
                   'location': 'b.py:9', 'desc': 'the prompt omits the CLI contract'}
-    closure = ('Closed by the review harness: refuted two cycles in a row — '
-               'the prompt includes the CLI rules at b.py:2')
+    closure = ('Closed by the review harness: the critic refuted this thread in an '
+               'earlier cycle ("the prompt includes the CLI rules at b.py:2") and '
+               'refuted its re-raise this cycle ("the prompt includes the CLI rules at '
+               'b.py:2")')
     block = diff._reviewer_history_block(
         [([f], {'Cleo-A12': closure})])
-    assert 'Closed by the review harness: refuted two cycles in a row' in block
+    assert ('Closed by the review harness: the critic refuted this thread in an earlier '
+            'cycle') in block
     assert 'the prompt includes the CLI rules at b.py:2' in block
     assert 'never reached the implementor' in block
     assert 'rejected by the implementor' not in block
@@ -2093,8 +2233,10 @@ def test_prior_rejection_detects_re_raised_rejected_thread() -> None:
     assert prior2 is not None and prior2[0] is rejected and prior2[1] == reason
     # A harness closure recorded in the history is not an implementor rejection, so it never
     # feeds the adjudicator as a rejection reason.
-    closure = ('Closed by the review harness: refuted two cycles in a row — '
-               'the alias is a plain type alias at src/core.py:4')
+    closure = ('Closed by the review harness: the critic refuted this thread in an '
+               'earlier cycle ("the alias is a plain type alias at src/core.py:4") '
+               'and refuted its re-raise this cycle ("the alias is a plain type alias '
+               'at src/core.py:4")')
     assert diff._prior_rejection([([rejected], {'Sage-A1': closure})],
                                  re_raised) is None
     # The newest rejection is the implementor's current position: it wins over an older one.
@@ -2106,9 +2248,9 @@ def test_prior_rejection_detects_re_raised_rejected_thread() -> None:
 
 
 def test_review_loop_closure_survives_label_churn() -> None:
-    # The two-cycle refutation closure keys on thread identity, not the churning
-    # [Name-Label]: the panel re-asserts the thread under a NEW label in the second
-    # cycle, and the harness still closes it.
+    # The refutation closure keys on concern identity (file + description), not the
+    # churning [Name-Label]: the panel re-asserts the thread under a NEW label in the
+    # second cycle, and the harness still closes it.
     from marsha.diff_validation import ValidationCheck, ValidationMetaResult
 
     refuted_first: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
