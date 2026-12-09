@@ -94,6 +94,15 @@ def test_impl_system_prompt_documents_spec_decision() -> None:
     assert '$ spec-decision' in prompt
     assert 'principal engineer' in prompt
     assert 'less complicated' in prompt
+    # The implementor is biased toward escalating genuine forks: the spec is high-level
+    # and cannot be precise about everything, so a few defensible options go to the
+    # spec-decision session rather than a silent pick.
+    assert 'high-level' in prompt
+    assert 'cannot be precise about everything' in prompt
+    assert 'a few defensible options' in prompt
+    assert 'do not pick one silently' in prompt
+    # The restriction on when it is appropriate to call remains.
+    assert 'A fork of yours cannot call it' in prompt
 
 
 def test_review_scope_note_covers_interpretation_decisions() -> None:
