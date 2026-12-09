@@ -703,6 +703,68 @@ def test_implementor_historian_compacts_on_schedule_under_budget() -> None:
     assert 'tool result 11' in compacted[-1]['content']
 
 
+def test_historian_phase_covers_implementor_and_forks() -> None:
+    # The scheduled historian runs for the long-lived tool-loop phases (the implementor and
+    # its forks); every other phase compacts only at the context limit.
+    assert tools._historian_phase('implement')
+    assert tools._historian_phase('fork')
+    assert not tools._historian_phase('review')
+    assert not tools._historian_phase('spec')
+
+
+def test_fork_historian_compacts_with_implementation_prompt() -> None:
+    # A fork is a copy of the implementor (same prompt, same live checklist), so its scheduled
+    # historian runs the progress-journal summarizer, not the review one: the fork's long tool
+    # loop stays bounded the same way the parent's does, instead of running at the full
+    # context budget for its whole life.
+    class HistorianMapper:
+        system = ''
+        model = 'm'
+
+        def __init__(self) -> None:
+            self.request = ''
+
+        async def run(self, request: str) -> str:
+            self.request = request
+            return 'Completed the typescript validator rows.'
+
+    ctx = tools.ToolContext(phase='fork', workdir='.')
+    tools.add_todo_item(ctx, '[T7] Fix the bigint runtime type')
+    ctx.written_files.append('marsha/backends/typescript.py')
+    mapper = types.SimpleNamespace(model='m', system='implementor system')
+    historian = HistorianMapper()
+    messages = [{'role': 'user', 'content': 'locked specification'}]
+    for index in range(12):
+        messages.extend([
+            {'role': 'assistant', 'content': f'$ edit validator {index}'},
+            {'role': 'user', 'content': f'tool result {index}'},
+        ])
+    prompt: list[str] = []
+
+    def get_historian(system: str, **_kwargs: Any) -> HistorianMapper:
+        prompt.append(system)
+        return historian
+
+    with patch.object(tools, 'resolve_context_window',
+                      new=AsyncMock(return_value=100_000)), \
+            patch.object(tools, 'fits', new=lambda *_args, **_kwargs: True), \
+            patch.object(tools, 'get_mapper', side_effect=get_historian), \
+            patch.object(tools, 'get_client', return_value=None):
+        compacted = asyncio.run(tools._maybe_compact_tool_history(
+            messages, mapper, ctx, force_historian=True))
+
+    assert compacted is not messages
+    assert 'locked specification' in compacted[0]['content']
+    assert 'Completed the typescript validator rows.' in compacted[0]['content']
+    assert ctx.compact_summary == 'Completed the typescript validator rows.'
+    # The implementor's journal prompt (not the review one), with the shared checklist and
+    # the fork's written files in the state block.
+    assert 'Act as a factual historian' in prompt[0]
+    assert 'Fix the bigint runtime type' in historian.request
+    assert 'marsha/backends/typescript.py' in historian.request
+    assert 'tool result 11' in compacted[-1]['content']
+
+
 def test_short_over_budget_tool_history_compacts_large_results() -> None:
     class SummaryMapper:
         async def run(self, _content: Any) -> str:

@@ -417,8 +417,8 @@ class ToolContext:
     # Empty until the first compaction. Re-attached to the first message so the
     # model retains a compressed memory of earlier work without the full history.
     compact_summary: str = ''
-    # Implementor turns since the last historian summary. This survives `$ finished` and
-    # subsequent CI-feedback calls because diff reuses the same ToolContext and history.
+    # Implementor (or fork) turns since the last historian summary. This survives `$ finished`
+    # and subsequent CI-feedback calls because diff reuses the same ToolContext and history.
     implementor_rounds_since_historian: int = 0
     # Explicit opt-in for code-review agents that return their final report through
     # `$ submit-review`. Kept separate from `phase`: repo exploration also uses phase='review'.
@@ -4192,14 +4192,27 @@ async def execute_command(commands: dict[str, ToolCommand], name: str, args: lis
         return f'error: command {name} failed ({type(e).__name__}): {e}'
 
 
-# Rolling-summary compaction: the implementor gets periodic progress-journal summaries, while
-# every phase still compacts immediately if its prompt nears the context limit. The summary is
-# prepended to the first message; the recent window stays verbatim for full fidelity on current
-# work. Periodic compaction bounds the input cost of long unattended implementation conversations.
+# Rolling-summary compaction: the implementor and its forks get periodic progress-journal
+# summaries, while every other phase still compacts immediately if its prompt nears the context
+# limit. The summary is prepended to the first message; the recent window stays verbatim for
+# full fidelity on current work. Periodic compaction bounds the input cost of long unattended
+# implementation conversations: a fork seeds its transcript from the parent's conversation and
+# adds hundreds of rounds on top, so without the historian it runs at the full context budget
+# for its whole life (run-71: a fork session grew to 1.6M chars and was re-sent on every one
+# of its 489 rounds, compacted only once, at the budget limit).
 SUMMARY_WINDOW = 20
 SUMMARY_MARKER = '\n\n## Summary of prior work:\n'
 SUMMARY_MAX_CHARS = 9000
 HISTORIAN_INTERVAL = 25
+
+
+def _historian_phase(phase: str) -> bool:
+    # The long-lived tool-loop phases that grow a large re-sent transcript: the implementor and
+    # its forks (a fork is a copy of the implementor; see the fork tool). These get the
+    # scheduled historian; every other phase compacts only when the prompt nears the context
+    # limit.
+    return phase.startswith('implement') or phase == 'fork'
+
 
 _SUMMARY_PROMPT_IMPLEMENT = '''You are maintaining a running summary of an implementation session. The agent is writing code, running tests, and fixing failures in a repository. Fold the prior summary and the new messages into an updated summary.
 
@@ -4264,14 +4277,17 @@ async def _maybe_compact_tool_history(messages: list[dict[str, str]], mapper: _M
     overflow = messages[1:recent_start]
     if not overflow:
         return messages
-    # Select the phase-appropriate summary prompt.
-    is_impl = ctx.phase.startswith('implement')
-    prompt = _SUMMARY_PROMPT_IMPLEMENT if is_impl else _SUMMARY_PROMPT_REVIEW
+    # Select the phase-appropriate summary prompt: the implementor and a fork (a copy of the
+    # implementor, working the same live checklist) get the progress-journal historian, whose
+    # state block carries the checklist and the files the session has written.
+    is_implementation = _historian_phase(ctx.phase)
+    prompt = (_SUMMARY_PROMPT_IMPLEMENT if is_implementation
+              else _SUMMARY_PROMPT_REVIEW)
     transcript = '\n'.join(
         f"[{m['role']}]\n{m['content'][:4000]}" for m in overflow)
     prior = ctx.compact_summary or '(none — this is the first compaction)'
     state = ''
-    if is_impl:
+    if is_implementation:
         known_files = '\n'.join(
             f'- {path}' for path in ctx.written_files) or '(none recorded)'
         state = (
@@ -4642,7 +4658,7 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
     last_protocol_issue = 'response did not end with a valid tool command'
     for round_ in range(max_rounds):
         force_historian = (
-            ctx.phase.startswith('implement')
+            _historian_phase(ctx.phase)
             and ctx.implementor_rounds_since_historian >= HISTORIAN_INTERVAL)
         if force_historian:
             compacted = await _maybe_compact_tool_history(
@@ -4655,7 +4671,7 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             # next CI checkpoint resumes from the compacted history, not a stale pre-compaction
             # list.
             messages[:] = compacted
-            if ctx.phase.startswith('implement'):
+            if _historian_phase(ctx.phase):
                 ctx.implementor_rounds_since_historian = 0
         elif force_historian:
             # Don't retry a failed/unavailable summary on every model turn. The ordinary context
@@ -4663,7 +4679,7 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             # interval.
             ctx.implementor_rounds_since_historian = 0
         text = await mapper.run(messages)
-        if ctx.phase.startswith('implement'):
+        if _historian_phase(ctx.phase):
             ctx.implementor_rounds_since_historian += 1
         interrupted_response = (
             isinstance(text, str)
