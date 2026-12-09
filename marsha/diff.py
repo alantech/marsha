@@ -66,6 +66,12 @@ IMPL_MAX_TOOL_ROUNDS = 1_000_000
 # rerun before it gives up (a hard cap so a genuinely broken build cannot
 # loop forever).
 MAX_VALIDATION_FIX_PASSES = 3
+# The NIT-only tail: when the only open findings are at most this many NITs (no MINOR or MAJOR;
+# a failing validator is itself a MAJOR finding, so validation passing is implied), the harness
+# repairs them and verifies the repair with the validation checkpoint alone, skipping the next
+# cycle's full review panel. One MINOR or MAJOR finding anywhere in the open set keeps the panel
+# running.
+NIT_TAIL_MAX_FINDINGS = 3
 # How many times the harness restarts the initial implementation session after a tool-protocol
 # death before it fails the run: the working tree and the todo checklist carry the dead
 # session's progress, so a fresh session (fresh transcript, fresh bounce counter) can resume
@@ -1778,7 +1784,16 @@ async def _run_review_loop(
             if tools.todo_list_ready(impl_ctx):
                 return True, [], checks
             active = _todo_findings(impl_ctx)
-        if cycle == review_cycles:
+        # NIT-only tail: a handful of nits is not worth billing the full panel to re-verify.
+        # Repair them below and re-run the validation checkpoint; a clean checkpoint ends the
+        # run without the next cycle's panel. A MINOR or MAJOR anywhere in the open set (or a
+        # failing validator, which is a MAJOR finding) keeps the normal loop.
+        nit_tail = (
+            bool(active)
+            and len(active) <= NIT_TAIL_MAX_FINDINGS
+            and all(str(finding.get('severity', 'MAJOR')).upper() == 'NIT'
+                    for finding in active))
+        if cycle == review_cycles and not nit_tail:
             return False, active, checks
         if debug:
             debug_print(f'[diff] cycle {cycle}/{review_cycles}: '
@@ -1807,6 +1822,31 @@ async def _run_review_loop(
         except Exception as error:
             raise ImplementorFailed(
                 f'review repair failed: {error}') from error
+        if nit_tail:
+            # Verify the nit repair with the same checkpoint the next cycle would have run
+            # before its panel: todo gate plus validation (with the bounded fix passes). A
+            # clean checkpoint is the run's end: the nits are fixed and validation passes, so
+            # there is nothing left for the panel to verify. A broken repair falls through to
+            # the ordinary loop, where the next cycle's panel re-runs as usual.
+            try:
+                tail_ready, tail_checks, _tail_findings = \
+                    await prepare_review_checkpoint(cycle)
+            except tools.ToolFailureLimitExceeded:
+                raise
+            except KeyboardInterrupt:
+                return False, active, checks
+            except PrimaryValidationUnavailable:
+                raise
+            except Exception as error:
+                raise ImplementorFailed(
+                    f'nit-tail re-validation failed: {error}') from error
+            if tail_ready:
+                log(f'diff: cycle {cycle}/{review_cycles}: '
+                    f'{len(active)} NIT-only finding(s) repaired and the validation '
+                    'checkpoint is clean; skipping the verification panel')
+                return True, [], tail_checks
+            if cycle == review_cycles:
+                return False, active, tail_checks
         # Record this cycle for the reviewers' next pass: the panel's findings with the
         # implementor's disposition of each — a rejected item keeps its reason; everything else
         # was addressed. A rejected finding the next cycle does not re-raise is settled (the

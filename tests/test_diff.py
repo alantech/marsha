@@ -763,6 +763,176 @@ def test_review_loop_repeats_panel_and_sends_prior_findings_to_meta() -> None:
     assert len(review_todos) == 1 and review_todos[0].completed
 
 
+def _nit_finding(name: str, label: str) -> Finding:
+    return {'name': name, 'label': label, 'severity': 'NIT',
+            'location': f'src/core.py:{label}', 'desc': f'the {label} cleanup nit',
+            'support': ''}
+
+
+def test_review_loop_nit_only_tail_skips_verification_panel() -> None:
+    # When only NITs remain, the harness repairs them and verifies the repair with the
+    # validation checkpoint alone: the panel that found the nits is the last panel pass.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    nits = [_nit_finding('Cleo', 'A1'), _nit_finding('Rosa', 'B2')]
+    panel = AsyncMock(side_effect=[nits])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        repair_requests.append(request)
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 3))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 1  # no verification panel after the tail repair
+    assert len(repair_requests) == 1
+    assert 'the A1 cleanup nit' in repair_requests[0]
+    assert 'the B2 cleanup nit' in repair_requests[0]
+
+
+def test_review_loop_nit_with_minor_keeps_verification_panel() -> None:
+    # One MINOR alongside the NITs keeps the ordinary loop: the repair is re-reviewed by
+    # the next cycle's panel instead of ending on the checkpoint alone.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    panel = AsyncMock(side_effect=[
+        [_nit_finding('Cleo', 'A1'),
+         {'name': 'Felix', 'label': 'C3', 'severity': 'MINOR',
+          'location': 'src/core.py:C3', 'desc': 'the retry loop drops the deadline',
+          'support': ''}],
+        []])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        repair_requests.append(request)
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 3))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 2  # the MINOR kept the next cycle's panel running
+    assert len(repair_requests) == 1
+    assert 'the retry loop drops the deadline' in repair_requests[0]
+
+
+def test_review_loop_nit_only_tail_at_cycle_cap() -> None:
+    # The tail applies at the final cycle too: a lone NIT at the cap is repaired and
+    # checkpoint-verified instead of failing the run unverified.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    panel = AsyncMock(side_effect=[[_nit_finding('Sage', 'D4')]])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    repair_requests: list[str] = []
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        repair_requests.append(request)
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    checks = [ValidationCheck('pytest -q', 'passed', 'ok')]
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return checks
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 1))
+
+    assert clean and remaining == [] and final_checks == checks
+    assert panel.await_count == 1
+    assert len(repair_requests) == 1
+    assert 'the D4 cleanup nit' in repair_requests[0]
+
+
+def test_review_loop_broken_nit_tail_reenters_panel() -> None:
+    # A nit repair that breaks validation does not end the run: the tail checkpoint
+    # fails (after the bounded fix passes), the loop falls through, and the next cycle's
+    # panel re-reviews the tree as usual.
+    from marsha.diff_validation import ValidationCheck, ValidationMetaResult
+
+    panel = AsyncMock(side_effect=[[_nit_finding('Cleo', 'A1')], []])
+    meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
+    repair_requests: list[str] = []
+    validation_calls = {'n': 0}
+    ok = [ValidationCheck('pytest -q', 'passed', 'ok')]
+    bad = [ValidationCheck('pytest -q', 'failed', 'boom')]
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        repair_requests.append(request)
+        _complete_test_todos(ctx)
+        return 'implemented'
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        # Cycle 1's pre-check passes; the tail's re-validation fails on every pass
+        # (the bounded fix passes included); cycle 2's pre-check passes again.
+        validation_calls['n'] += 1
+        if validation_calls['n'] == 1 or validation_calls['n'] >= 6:
+            return ok
+        return bad
+
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, 'run_validation_meta_review', new=meta), \
+         patch.object(diff, '_run_implementor',
+                      new=AsyncMock(side_effect=implementor_pass)), \
+         patch.object(diff, '_run_validation_cycle', new=validated):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec',
+            'test-model', 5, False, False, 'pytest -q', True, 'constraints', 2))
+
+    assert clean and remaining == [] and final_checks == ok
+    assert panel.await_count == 2  # the broken repair re-entered the ordinary loop
+    # One tail repair, the three bounded validation fix passes, and cycle 2's todo
+    # checkpoint (the last fix pass left the validation-failure todo pending).
+    assert len(repair_requests) == (1 + diff.MAX_VALIDATION_FIX_PASSES + 1)
+
+
 def _refuted_sage_finding() -> Finding:
     return {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
             'location': 'src/core.py:10',
