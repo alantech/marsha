@@ -30,6 +30,7 @@ from marsha.personas import (build_registry, dedup_by_location, dedup_findings,
                              format_findings, load_editor, load_persona,
                              personas_dir, position_label, prior_round_block,
                              resolve_loop_reviewers, run_personas)
+from marsha.spec_decision import format_spec_decisions
 from marsha.utils import run_subprocess
 
 # External context (a PR body + comments, or a Linear ticket) and the diff itself can be
@@ -642,7 +643,7 @@ If every finding survives your attempt to falsify it, your result is the single 
 NO OBJECTIONS
 
 Otherwise your result is one line per finding you refuted, and nothing else, each in exactly this form:
-[Name-Label] - <one sentence stating the contradiction, citing the file:line of the counter-evidence>
+[Name-Label] - <one sentence stating the contradiction, citing the file:line of the counter-evidence, or the decision's number for a scope-line refutation>
 
 Use each finding's exact [Name-Label]. Do not restate a reviewer's name, do not re-raise or add
 findings, do not restate agreement, and write no prose outside those lines.
@@ -709,7 +710,8 @@ async def critic_gate(findings: list[Finding], tool_ctx: tools.ToolContext,
                       model: str | None, base_name: str, base_ref: str, debug: bool = False,
                       reasoning_effort: str | None = None, seed: int | None = None,
                       max_rounds: int | None = None,
-                      working_tree: bool = False) -> str:
+                      working_tree: bool = False,
+                      spec_decisions: list[str] | None = None) -> str:
     # The critic (Vera): actively search the code for counter-evidence to each finding — a
     # claimed-missing call/import that is present, a claimed-undefined symbol that is defined, a
     # "corrupted" file that is actually valid — and return refutations citing the [Name-Label]s,
@@ -760,11 +762,20 @@ async def critic_gate(findings: list[Finding], tool_ctx: tools.ToolContext,
     sources_block = ('\n\n# Sources the reviewers retrieved (docs/URLs)\n\n'
                      + '\n\n'.join(source_lines)
                      if source_lines else '')
+    # The decisions recorded in this run (binding): where a decision states what it
+    # deliberately leaves out of scope for this iteration, that line is the bar the panel's
+    # findings are held to — the ground for the fourth pass.
+    decisions_block = ''
+    if spec_decisions:
+        decisions_block = ('\n\n# Decisions recorded in this run (binding; where a decision '
+                           'states what it deliberately leaves out of scope for this iteration, '
+                           'that line is the bar)\n\n'
+                           + format_spec_decisions(spec_decisions))
     source_read = (f'`git show :<path>` or `git diff {base_ref} -- <path>`'
                    if working_tree else '`git show HEAD:<path>`')
     user = (
         f'Falsify the findings below against the actual code (default branch `{base_name}`, '
-        f'diff base ref `{base_ref}`), working through all three of your passes for EACH '
+        f'diff base ref `{base_ref}`), working through all four of your passes for EACH '
         f'finding:\n'
         f'1. Factual premises about this codebase — read the cited lines with {source_read} and '
         f'grep symbols as whole words, with no language-specific definition keyword assumed; if '
@@ -781,14 +792,21 @@ async def critic_gate(findings: list[Finding], tool_ctx: tools.ToolContext,
         f'behavior (benchmark numbers, CVE status, version-specific quirks, third-party '
         f'guarantees) — those must name, in their support, a source the reviewer actually '
         f'retrieved (listed under "Sources the reviewers retrieved"); if no such source exists, '
-        f'refute the finding as an ungrounded assertion.\n\n'
-        f'Do not refute a finding you cannot ground in a file:line you read or in the actual '
-        f'behavior of a language or tool, and do not dispute a judgment call its code and sources '
-        f'genuinely support. Use the code the reviewer already read below as your starting point '
-        f'and probe only what you still need. Report, in the fixed form, exactly the findings you '
-        f'refute in these three passes.\n\n'
+        f'refute the finding as an ungrounded assertion.\n'
+        f'4. Demands beyond the explicit scope of a recorded decision — applies only when this '
+        f'request carries a "Decisions recorded in this run" section: a decision may state what '
+        f'it deliberately leaves out of scope for this iteration, and that line is binding; a '
+        f'finding whose requirement goes beyond a decision\'s stated out-of-scope line is a '
+        f'demand the run has already answered: refute it, citing the decision\'s number and the '
+        f'line it crosses. A decision that does not say a thing is out of scope leaves it open, '
+        f'and no decision outranks the locked specification.\n\n'
+        f'Do not refute a finding you cannot ground in a file:line you read, in the actual '
+        f'behavior of a language or tool, or in a recorded decision\'s explicit scope line, and '
+        f'do not dispute a judgment call its code and sources genuinely support. Use the code '
+        f'the reviewer already read below as your starting point and probe only what you still '
+        f'need. Report, in the fixed form, exactly the findings you refute in these passes.\n\n'
         f'# Findings under review\n\n'
-        + findings_block + evidence_block + sources_block)
+        + findings_block + decisions_block + evidence_block + sources_block)
     mapper = get_mapper(system, n_results=1, stats_stage='review',
                         model=model, label='review:critic',
                         reasoning_effort=reasoning_effort, seed=seed)
@@ -2234,7 +2252,9 @@ async def _per_persona_critique(reviewers: list[tuple[str, str, int]],
                                 reasoning_effort: str | None, seed: int | None,
                                 debug: bool, working_tree: bool = False,
                                 fail_on_incomplete: bool = False,
-                                scope_note: str = '') -> list[Finding]:
+                                scope_note: str = '',
+                                spec_decisions: list[str] | None = None
+                                ) -> list[Finding]:
     # Critique each reviewer's findings in isolation — a small, focused set, not the pooled panel —
     # and where the critic refutes one, give that single reviewer one pass to correct or drop it.
     # A finding that falsely claims real code is wrong ("foo is undefined" when it is defined) is
@@ -2250,7 +2270,7 @@ async def _per_persona_critique(reviewers: list[tuple[str, str, int]],
         refutation = await critic_gate(
             group, tool_ctx, model, base_name, base_ref, debug=debug,
             reasoning_effort=reasoning_effort, seed=seed,
-            working_tree=working_tree)
+            working_tree=working_tree, spec_decisions=spec_decisions)
         if not refutation:
             return group
         if debug:
@@ -2300,7 +2320,8 @@ async def _review_pass(reviewers: list[tuple[str, str, int]], message: str,
                        reasoning_effort: str | None, seed: int,
                        debug: bool, fail_on_incomplete: bool = False,
                        working_tree: bool = False,
-                       scope_note: str = '') -> list[Finding]:
+                       scope_note: str = '',
+                       spec_decisions: list[str] | None = None) -> list[Finding]:
     # One full review pass: the panel proposes findings; the conventions gate rebuts the ones that
     # violate a real convention; the panel revises with the rebuttal (rounds >= 2). Converges when
     # the gate is quiet, the panel is clean, or the round budget is exhausted. Returns the
@@ -2335,7 +2356,8 @@ async def _review_pass(reviewers: list[tuple[str, str, int]], message: str,
                 tool_ctx, prior_labels_by_number, reasoning_effort, seed, debug,
                 working_tree=working_tree,
                 fail_on_incomplete=fail_on_incomplete,
-                scope_note=scope_note)
+                scope_note=scope_note,
+                spec_decisions=spec_decisions)
         # Accumulate each reviewer's git evidence across EVERY round of this pass. A reviewer
         # verifies with git in an early round and may re-state the finding in a later round without
         # re-probing (its later-round ledger is then empty), so its evidence spans all rounds — not

@@ -56,10 +56,13 @@ _PERSONA_FILE = '_spec-principal.md'
 _STAGE_CONTRACT = '''
 
 ## How this session ends
-When your review is complete, end the session with the `$ submit` terminal command. The payload must carry exactly these labeled lines, each label at the start of its own line, in this order:
+When your review is complete, end the session with the `$ submit` terminal command. The payload must carry these labeled lines, each label at the start of its own line, in this order:
 DECISION: <the chosen path, stated concretely and completely enough that the implementor can build it without guessing>
 RATIONALE: <why this path wins; name the long-term-maintenance tradeoff>
 CONSTRAINTS: <the binding implementation constraints that follow from the decision, one per line, or exactly "none">
+When the question arises from an open review finding (the implementation checklist shows the finding it is repairing), add a final line
+SCOPE: <the closed set of behaviors your decision requires, and what it deliberately leaves out of scope for this iteration>
+so the review panel that follows holds the code to that bar: a gap inside the bar stays a finding, a demand beyond it does not. Omit the line when no open finding is involved.
 If the question exposes a genuine contradiction inside the locked specification rather than an open point, start the payload with a line
 CONTRADICTION: <the two spec statements that cannot both be honored>
 and still give your DECISION, RATIONALE, and CONSTRAINTS after it: the decision is the way forward the run should take, and the contradiction must reach the record so it can be surfaced. Put nothing after the labeled lines that the labels do not carry.

@@ -36,10 +36,14 @@ def test_principal_persona_file_loads() -> None:
 
 def test_stage_contract_names_payload_labels_and_terminal() -> None:
     # The submission protocol is the runner's: the stage contract names the labeled payload
-    # lines and the terminal command that ends the session.
+    # lines and the terminal command that ends the session. The optional SCOPE line is the
+    # decision's verification bar: when the decision settles an open review finding, it must
+    # state the closed set of required behaviors and what is deliberately out of scope, so the
+    # panel that follows holds the code to that bar and the critic can refute demands beyond it.
     assert 'DECISION:' in spec_decision._STAGE_CONTRACT
     assert 'RATIONALE:' in spec_decision._STAGE_CONTRACT
     assert 'CONSTRAINTS:' in spec_decision._STAGE_CONTRACT
+    assert 'SCOPE:' in spec_decision._STAGE_CONTRACT
     assert 'CONTRADICTION:' in spec_decision._STAGE_CONTRACT
     assert '$ submit' in spec_decision._STAGE_CONTRACT
 
@@ -65,6 +69,16 @@ def test_parse_spec_decision_payload_strips_whitespace_padding() -> None:
 def test_parse_spec_decision_payload_accepts_contradiction_callout() -> None:
     text = ('CONTRADICTION: section 2 vs section 7\n'
             'DECISION: prefer section 7\nRATIONALE: r\nCONSTRAINTS: none')
+    assert spec_decision.parse_spec_decision_payload(text) == text
+
+
+def test_parse_spec_decision_payload_accepts_scope_bar() -> None:
+    # A decision that settles an open review finding carries the optional SCOPE line (the
+    # verification bar for the panel and the critic); the whole record, bar included, is the
+    # normalized contract.
+    text = ('DECISION: keep project checks black-box\nRATIONALE: r\n'
+            'CONSTRAINTS: none\n'
+            'SCOPE: verify the CLI and HTTP contracts; no fixture-based coverage this iteration')
     assert spec_decision.parse_spec_decision_payload(text) == text
 
 

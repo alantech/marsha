@@ -1393,7 +1393,7 @@ async def _review_gate(cwd: str, base_name: str, base_ref: str, spec_text: str,
             prior_block_by_number, prior_labels_by_number,
             reasoning_effort or REVIEW_REASONING_EFFORT, REVIEW_SEED, debug,
             fail_on_incomplete=True, working_tree=True,
-            scope_note=REVIEW_SCOPE_NOTE)
+            scope_note=REVIEW_SCOPE_NOTE, spec_decisions=spec_decisions)
     except Exception as e:
         # The review did not complete (a reviewer failed with nothing to fall back on). That is
         # not a clean review: do not proceed to a commit on the strength of a review that could

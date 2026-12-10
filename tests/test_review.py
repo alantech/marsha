@@ -1389,6 +1389,30 @@ def test_working_tree_review_pass_marks_critic_code_mode(repo: Any) -> None:
     assert received == [True]
 
 
+def test_review_pass_forwards_spec_decisions_to_critic(repo: Any) -> None:
+    # The review gate records decisions that bind the run; the critic gate (the fourth pass,
+    # scope-line refutation) only works if _review_pass forwards them through.
+    finding: list[Finding] = [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                               'location': 'a.txt:2', 'desc': 'uncommitted defect'}]
+    received: list[Any] = []
+
+    async def fake_personas(*args: Any, **kwargs: Any) -> list[Finding]:
+        return finding
+
+    async def fake_critic(*args: Any, **kwargs: Any) -> str:
+        received.append(kwargs.get('spec_decisions'))
+        return ''
+
+    decisions = ['DECISION: the bar']
+    with patch.object(review, 'run_personas', new=fake_personas), \
+         patch.object(review, 'critic_gate', new=fake_critic):
+        asyncio.run(review._review_pass(
+            [('Sage', 'body', 1)], 'msg', 'm', 'main', 'main', 0, '',
+            tools.ToolContext(phase='review', workdir=repo, notes=[]),
+            {}, {}, None, 0, False, spec_decisions=decisions))
+    assert received == [decisions]
+
+
 # --- the conventions gate -----------------------------------------------------
 
 
@@ -1568,6 +1592,44 @@ def test_critic_gate_requests_behavior_claims_checked_against_own_knowledge(repo
     # The no-source-cited ground is scoped to external facts, not standard behavior: the request
     # must not tell the critic to pass behavior claims on that ground.
     assert 'not a reason to let one' in request
+    # No decisions recorded in this run: the fourth pass has no ground to stand on, and the
+    # request must not pretend it does (the pass-4 instruction names the section, but the
+    # decisions block itself is absent).
+    assert 'Decisions recorded in this run (binding' not in request
+
+
+def test_critic_gate_carries_recorded_decisions(repo: Any) -> None:
+    # A decision's explicit out-of-scope line is binding on the run: when the run recorded
+    # decisions, the critic's request carries them (the ground for the fourth pass) so a finding
+    # demanding behavior beyond the bar can be refuted by citing the decision's number.
+    class QuietMapper:
+        system = ''
+        model = 'm'
+
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        async def run(self, messages: Any) -> str:
+            self.calls.append(messages)
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    'NO OBJECTIONS\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
+
+    finding: list[Finding] = [{'name': 'Ezra', 'label': 'A4', 'severity': 'MAJOR',
+                               'location': 'm.py:69', 'desc': 'oracle misses the CLI contract'}]
+    ctx = tools.ToolContext(phase='review', workdir=repo, notes=[])
+    mapper = QuietMapper()
+    with patch.object(review, 'get_mapper', return_value=mapper):
+        result = asyncio.run(_CRITIC_GATE(
+            finding, ctx, 'm', 'main', 'main',
+            spec_decisions=['DECISION: keep project checks black-box\n'
+                            'SCOPE: verify the CLI and HTTP contracts; no fixture coverage']))
+    assert result == ''
+    request = mapper.calls[0][0]['content']
+    assert 'Decisions recorded in this run (binding' in request
+    assert 'keep project checks black-box' in request
+    assert 'out of scope for this iteration' in request
+    assert 'citing the decision' in request
 
 
 def test_archivist_clearance_parses_verdicts(repo: Any) -> None:
