@@ -2312,6 +2312,95 @@ async def _per_persona_critique(reviewers: list[tuple[str, str, int]],
     return [f for sub in results for f in sub]
 
 
+async def _conventions_rereview(
+        reviewers: list[tuple[str, str, int]], prior_findings: list[Finding],
+        prior_preamble: str, message: str, model: str | None,
+        tool_ctx: tools.ToolContext, prior_block_by_number: dict[int, str],
+        prior_labels_by_number: dict[int, set[str]], guidance: str,
+        reasoning_effort: str | None, seed: int | None, debug: bool,
+        fail_on_incomplete: bool = False,
+        scope_note: str = '') -> tuple[list[Finding], list[Finding]]:
+    # The round >= 2 re-review after the conventions gate rebutted: re-run only the reviewers
+    # whose findings the gate rebutted, carrying the rest of the panel forward untouched. The
+    # gate cites findings by [Name-Label], so a rebuttal names its reviewer; re-running the whole
+    # panel would have every un-rebutted reviewer re-read the diff and re-derive findings it
+    # already defended, to answer a push-back that never addressed it. Returns (findings, ran):
+    # findings is the round's full set (carried forward + the re-run reviewers' fresh findings)
+    # and ran is only the re-run subset, so the pass accumulates each reviewer's evidence once
+    # per round it actually ran (a carried-forward finding's evidence was already accumulated
+    # in the round that produced it).
+    refutations = parse_refutations(prior_preamble)
+    by_reviewer: dict[str, list[Finding]] = {}
+    for f in prior_findings:
+        by_reviewer.setdefault(f['name'], []).append(f)
+    # Re-run a reviewer only when the gate cited one of its own prior findings; a malformed
+    # line naming an unknown reviewer is ignored (a parse failure must never re-run a reviewer
+    # on the gate's say-so alone).
+    refuted = sorted({f['name'] for f in prior_findings
+                      if f'{f["name"]}-{f["label"]}' in refutations})
+    specs = {s[0]: s for s in reviewers}
+
+    async def handle(name: str) -> list[Finding]:
+        spec = specs[name]
+        rev_message = (message + prior_round_block(
+            by_reviewer[name], prior_preamble, 'the conventions review')
+            + _REFUTE_CONFIDENCE_RULE)
+        revised = await run_personas(
+            [spec], rev_message, model, 'review', debug=debug, loop='review',
+            guidance=guidance, tool_ctx=tool_ctx, max_tool_rounds=REVIEW_MAX_TOOL_ROUNDS,
+            prior_block_by_number=prior_block_by_number,
+            prior_labels_by_number=prior_labels_by_number,
+            reasoning_effort=reasoning_effort, seed=seed,
+            fail_on_incomplete=fail_on_incomplete, scope_note=scope_note)
+        # A finding the reviewer re-states (defends) carries the gate's rebuttal, so the review
+        # loop can pair it with the thread's earlier rebuttals and close the thread when the
+        # gate rebuts the re-raise.
+        for f in revised:
+            fid = f"{f.get('name', '')}-{f.get('label', '')}"
+            if fid in refutations:
+                f['refutation'] = refutations[fid]
+        return revised
+
+    if not refuted:
+        # The gate rebutted something its report does not tie to any prior finding (a malformed
+        # line): no reviewer can be identified as owing an answer, so re-run the full panel
+        # against the raw preamble, as a whole-panel revision.
+        user_message = (message + prior_round_block(
+            prior_findings, prior_preamble, 'the conventions review')
+            + _REFUTE_CONFIDENCE_RULE)
+        full = await run_personas(
+            reviewers, user_message, model, 'review',
+            debug=debug, loop='review', guidance=guidance,
+            tool_ctx=tool_ctx, max_tool_rounds=REVIEW_MAX_TOOL_ROUNDS,
+            prior_block_by_number=prior_block_by_number,
+            prior_labels_by_number=prior_labels_by_number,
+            reasoning_effort=reasoning_effort, seed=seed,
+            fail_on_incomplete=fail_on_incomplete, scope_note=scope_note)
+        return full, full
+    if debug:
+        for name in refuted:
+            debug_print(f'[Review] conventions re-review: re-running {name}')
+            for gf in by_reviewer[name]:
+                fid = f'{name}-{gf["label"]}'
+                if fid in refutations:
+                    debug_print(f'  [rebutted] [{fid}] {gf.get("location")}: '
+                                f'{gf.get("desc")}')
+        debug_print(f'[Review] conventions re-review: '
+                    f'{len(by_reviewer) - len(refuted)} reviewer(s) carried forward')
+    results = await asyncio.gather(*(handle(name) for name in refuted))
+    revised_by_name = dict(zip(refuted, results))
+    findings: list[Finding] = []
+    ran: list[Finding] = []
+    for name, _body, _number in reviewers:
+        group = by_reviewer.get(name)
+        if not group:
+            continue
+        if name in revised_by_name:
+            ran.extend(revised_by_name[name])
+        findings.extend(revised_by_name.get(name, group))
+    return findings, ran
+
+
 async def _review_pass(reviewers: list[tuple[str, str, int]], message: str,
                        model: str | None, base_name: str, base_ref: str, rounds: int,
                        guidance: str, tool_ctx: tools.ToolContext,
@@ -2323,47 +2412,54 @@ async def _review_pass(reviewers: list[tuple[str, str, int]], message: str,
                        scope_note: str = '',
                        spec_decisions: list[str] | None = None) -> list[Finding]:
     # One full review pass: the panel proposes findings; the conventions gate rebuts the ones that
-    # violate a real convention; the panel revises with the rebuttal (rounds >= 2). Converges when
-    # the gate is quiet, the panel is clean, or the round budget is exhausted. Returns the
-    # exact-duplicate-collapsed findings (before semantic consolidation) — ready for consensus
-    # voting across passes, or a single-pass consolidation.
+    # violate a real convention; the rebutted reviewers re-review against the rebuttal (rounds
+    # >= 2), carrying the un-rebutted findings forward. Converges when the gate is quiet, the
+    # panel is clean, or the round budget is exhausted. Returns the exact-duplicate-collapsed
+    # findings (before semantic consolidation) — ready for consensus voting across passes, or a
+    # single-pass consolidation.
     prior_findings: list[Finding] = []
     prior_preamble: str = ''
     actionable: list[Finding] = []
     evidence_by_number: dict[int | None, list[tuple[str, str]]] = {}
     sources_by_number: dict[int | None, list[tuple[str, str]]] = {}
     for i in range(rounds + 1):
-        user_message = message
-        if i > 0:
-            user_message += prior_round_block(
-                prior_findings, prior_preamble, 'the conventions review')
-            user_message += _REFUTE_CONFIDENCE_RULE
-        findings = await run_personas(
-            reviewers, user_message, model, 'review',
-            debug=debug, loop='review', guidance=guidance,
-            tool_ctx=tool_ctx, max_tool_rounds=REVIEW_MAX_TOOL_ROUNDS,
-            prior_block_by_number=prior_block_by_number,
-            prior_labels_by_number=prior_labels_by_number,
-            reasoning_effort=reasoning_effort, seed=seed,
-            fail_on_incomplete=fail_on_incomplete, scope_note=scope_note)
-        # Per-persona critique: critique each reviewer's findings in isolation (a small, focused
-        # set, not the pooled panel) and give any reviewer the critic refutes one pass to correct
-        # or drop it. Run on the initial proposal (i == 0); later rounds are the panel already
-        # revising against push-back.
-        if i == 0 and findings:
-            findings = await _per_persona_critique(
-                reviewers, findings, message, model, base_name, base_ref, guidance,
-                tool_ctx, prior_labels_by_number, reasoning_effort, seed, debug,
-                working_tree=working_tree,
-                fail_on_incomplete=fail_on_incomplete,
-                scope_note=scope_note,
-                spec_decisions=spec_decisions)
-        # Accumulate each reviewer's git evidence across EVERY round of this pass. A reviewer
-        # verifies with git in an early round and may re-state the finding in a later round without
-        # re-probing (its later-round ledger is then empty), so its evidence spans all rounds — not
-        # just the one that emitted a given finding. The gate must judge a finding against the code
-        # the reviewer actually read over the whole pass.
-        for f in findings:
+        if i == 0:
+            findings = await run_personas(
+                reviewers, message, model, 'review',
+                debug=debug, loop='review', guidance=guidance,
+                tool_ctx=tool_ctx, max_tool_rounds=REVIEW_MAX_TOOL_ROUNDS,
+                prior_block_by_number=prior_block_by_number,
+                prior_labels_by_number=prior_labels_by_number,
+                reasoning_effort=reasoning_effort, seed=seed,
+                fail_on_incomplete=fail_on_incomplete, scope_note=scope_note)
+            # Per-persona critique: critique each reviewer's findings in isolation (a small,
+            # focused set, not the pooled panel) and give any reviewer the critic refutes one
+            # pass to correct or drop it. Run on the initial proposal (i == 0); later rounds
+            # are the panel already revising against push-back.
+            if findings:
+                findings = await _per_persona_critique(
+                    reviewers, findings, message, model, base_name, base_ref, guidance,
+                    tool_ctx, prior_labels_by_number, reasoning_effort, seed, debug,
+                    working_tree=working_tree,
+                    fail_on_incomplete=fail_on_incomplete,
+                    scope_note=scope_note,
+                    spec_decisions=spec_decisions)
+            ran = findings
+        else:
+            # The conventions gate rebutted the prior round: re-run only the reviewers it
+            # rebutted, carrying the rest of the panel forward untouched.
+            findings, ran = await _conventions_rereview(
+                reviewers, prior_findings, prior_preamble, message, model, tool_ctx,
+                prior_block_by_number, prior_labels_by_number, guidance,
+                reasoning_effort, seed, debug,
+                fail_on_incomplete=fail_on_incomplete, scope_note=scope_note)
+        # Accumulate each re-run reviewer's git evidence for this round. A reviewer verifies
+        # with git in an early round and may re-state the finding in a later round without
+        # re-probing (its later-round ledger is then empty), so its evidence spans all rounds
+        # it ran — the gate must judge a finding against the code the reviewer actually read
+        # over the whole pass. A carried-forward finding of a re-review round is not
+        # re-accumulated: its evidence was already gathered in the round that produced it.
+        for f in ran:
             evidence_by_number.setdefault(
                 _label_reviewer_number(f['label']), []).extend(f.get('evidence') or [])
             sources_by_number.setdefault(

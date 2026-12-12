@@ -2383,6 +2383,182 @@ def test_review_pass_propagates_incomplete_failure_policy_to_revision(
                 ctx, {}, {}, None, 1, False, fail_on_incomplete=True))
 
 
+def test_conventions_rereview_reruns_only_rebutted_reviewer(repo: Any) -> None:
+    # The gate rebuts Sage's finding: only Sage re-runs. Eli's finding carries forward
+    # untouched (not re-run, not re-accumulated), so a one-line rebuttal does not re-read
+    # the diff across the whole panel.
+    sage: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                     'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+                     'evidence': [('$ git show HEAD:a.txt', 'one\nTWO\nthree')]}
+    eli: Finding = {'name': 'Eli', 'label': 'A2', 'severity': 'MAJOR',
+                    'location': 'b.txt:4', 'desc': 'other thing', 'support': '',
+                    'evidence': []}
+    calls: list[Any] = []
+
+    async def fake_panel(reviewers: Any, message: Any, model: Any, stage: Any, **k: Any) -> Any:
+        calls.append(reviewers)
+        assert [r[0] for r in reviewers] == ['Sage']  # only the rebutted reviewer re-runs
+        assert 'Previous review round' in message
+        assert 'conventions review' in message
+        assert '[Sage-A1]' in message
+        assert 'DEFEND' in message
+        return [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+                 'desc': 'defended finding', 'support': '', 'evidence': []}]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=fake_panel):
+        findings, ran = asyncio.run(review._conventions_rereview(
+            [('Sage', 'body', 1), ('Eli', 'body', 2)], [sage, eli],
+            '[Sage-A1] - a convention', 'msg', 'm', ctx, {}, {}, '', None, None,
+            False))
+    assert len(calls) == 1  # one surgical re-run, not one per panel reviewer
+    assert [f['desc'] for f in findings] == ['defended finding', 'other thing']
+    assert findings[1] is eli  # carried forward untouched
+    assert [f['desc'] for f in ran] == ['defended finding']  # only Sage re-ran
+
+
+def test_conventions_rereview_defended_finding_carries_rebuttal(repo: Any) -> None:
+    # A finding the reviewer re-states (defends) after the gate's rebuttal carries it, so the
+    # review loop can pair it with the thread's earlier rebuttals and close the thread when the
+    # gate rebuts the re-raise.
+    finding: Finding = {
+        'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+        'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+        'evidence': [('$ git show HEAD:a.txt', 'one\nTWO')],
+    }
+
+    async def fake_panel(*args: Any, **kwargs: Any) -> list[Finding]:
+        # The reviewer defends: it re-submits the finding under its own label.
+        return [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+                 'desc': 'defended finding', 'support': '', 'evidence': []}]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=fake_panel):
+        out, _ran = asyncio.run(review._conventions_rereview(
+            [('Sage', 'body', 1)], [finding], '[Sage-A1] - a convention', 'msg', 'm',
+            ctx, {}, {}, '', None, None, False))
+    assert [f['desc'] for f in out] == ['defended finding']
+    assert out[0]['refutation'] == 'a convention'
+
+
+def test_conventions_rereview_malformed_preamble_reruns_full_panel(repo: Any) -> None:
+    # A rebuttal the gate's report does not tie to any prior finding (a malformed line) names
+    # no reviewer, so the full panel re-runs against the raw preamble: a malformed gate line
+    # must not silently drop the rebuttal.
+    sage: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                     'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+                     'evidence': []}
+    eli: Finding = {'name': 'Eli', 'label': 'A2', 'severity': 'MAJOR',
+                    'location': 'b.txt:4', 'desc': 'other thing', 'support': '',
+                    'evidence': []}
+    calls: list[Any] = []
+
+    async def fake_panel(reviewers: Any, message: Any, model: Any, stage: Any, **k: Any) -> Any:
+        calls.append((reviewers, message))
+        return [sage, eli]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=fake_panel):
+        findings, ran = asyncio.run(review._conventions_rereview(
+            [('Sage', 'body', 1), ('Eli', 'body', 2)], [sage, eli],
+            'the codebase does not do this, fix it', 'msg', 'm', ctx, {}, {}, '',
+            None, None, False))
+    assert len(calls) == 1
+    assert [r[0] for r in calls[0][0]] == ['Sage', 'Eli']  # the whole panel re-runs
+    assert 'Previous review round' in calls[0][1]
+    assert 'the codebase does not do this' in calls[0][1]
+    assert findings is ran  # nothing was carried forward
+
+
+def test_conventions_rereview_failed_revision_drops_rebutted_finding(repo: Any) -> None:
+    # A reviewer the gate rebuts, whose revision yields no findings, has the rebutted finding
+    # dropped: the revision did not re-establish it, so it does not survive the re-review.
+    sage: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                     'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+                     'evidence': []}
+    eli: Finding = {'name': 'Eli', 'label': 'A2', 'severity': 'MAJOR',
+                    'location': 'b.txt:4', 'desc': 'other thing', 'support': '',
+                    'evidence': []}
+
+    async def fake_panel(*args: Any, **kwargs: Any) -> list[Finding]:
+        return []  # the revision yields no findings
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=fake_panel):
+        out, ran = asyncio.run(review._conventions_rereview(
+            [('Sage', 'body', 1), ('Eli', 'body', 2)], [sage, eli],
+            '[Sage-A1] - a convention', 'msg', 'm', ctx, {}, {}, '', None, None,
+            False))
+    assert [f['desc'] for f in out] == ['other thing']
+    assert ran == []
+
+
+def test_conventions_rereview_failure_policy_propagates(repo: Any) -> None:
+    finding: Finding = {
+        'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+        'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+        'evidence': [],
+    }
+
+    async def failed_revision(*args: Any, **kwargs: Any) -> list[Finding]:
+        assert kwargs['fail_on_incomplete'] is True
+        raise RuntimeError('revision provider failed')
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=failed_revision):
+        with pytest.raises(RuntimeError, match='revision provider failed'):
+            asyncio.run(review._conventions_rereview(
+                [('Sage', 'body', 1)], [finding], '[Sage-A1] - a convention', 'msg',
+                'm', ctx, {}, {}, '', None, None, False, fail_on_incomplete=True))
+
+
+def test_review_pass_rereviews_only_rebutted_reviewer(repo: Any) -> None:
+    # Round 2 of the review loop re-runs only the reviewer the gate rebutted: the other
+    # reviewer's finding carries forward untouched, and its round-0 evidence is not
+    # re-accumulated (it was already gathered when the finding was produced).
+    round1: list[Finding] = [
+        {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+         'desc': 'bad thing', 'support': '',
+         'evidence': [('$ git show HEAD:a.txt', 'one\nTWO\nthree')]},
+        {'name': 'Eli', 'label': 'A2', 'severity': 'MAJOR', 'location': 'b.txt:4',
+         'desc': 'other thing', 'support': '',
+         'evidence': [('$ git show HEAD:b.txt', 'four\nfive')]},
+    ]
+    calls: list[Any] = []
+
+    async def fake_personas(reviewers: Any, message: Any, model: Any, stage: Any,
+                            **k: Any) -> Any:
+        calls.append([r[0] for r in reviewers])
+        if len(calls) == 1:
+            return round1
+        assert calls[-1] == ['Sage']  # only the rebutted reviewer re-runs in round 2
+        return [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+                 'desc': 'bad thing', 'support': '', 'evidence': []}]
+
+    async def fake_critic(*args: Any, **kwargs: Any) -> str:
+        return ''
+
+    async def fake_gate(*args: Any, **kwargs: Any) -> str:
+        return '[Sage-A1] - a convention'
+
+    with patch.object(review, 'run_personas', new=fake_personas), \
+            patch.object(review, 'critic_gate', new=fake_critic), \
+            patch.object(review, 'conventions_gate', new=fake_gate):
+        out = asyncio.run(review._review_pass(
+            [('Sage', 'body', 1), ('Eli', 'body', 2)], 'msg', 'm', 'main', 'main', 1, '',
+            tools.ToolContext(phase='review', workdir=repo, notes=[]),
+            {}, {}, None, 0, False))
+    assert len(calls) == 2  # round 0 (full panel) + one surgical round-2 re-run
+    assert [f['desc'] for f in out] == ['bad thing', 'other thing']
+    eli = [f for f in out if f['name'] == 'Eli'][0]
+    # Eli's finding was carried forward: its evidence is the round-0 ledger exactly once.
+    assert eli['evidence'] == [('$ git show HEAD:b.txt', 'four\nfive')]
+    sage = [f for f in out if f['name'] == 'Sage'][0]
+    # Sage's re-stated finding keeps the code it read in round 0 (the round-2 ledger is empty
+    # because the reviewer re-stated the finding without re-probing).
+    assert sage['evidence'] == [('$ git show HEAD:a.txt', 'one\nTWO\nthree')]
+
+
 def test_corroborated_keeps_only_recurring_concerns() -> None:
     # A concern restated across a majority of passes survives; a one-pass fluke is dropped.
     def f(label: str, loc: str, desc: str) -> Any:
