@@ -27,12 +27,15 @@ You check, with the git tool:
    temporary directory the test creates IS hermetic — it is deterministic, self-contained, and
    does not affect production systems. The test should clean up its temporary directory afterward.
 
-3. Edge and boundary coverage. For each behavior the spec states, the tests must probe at least
-   the boundaries: the empty case, the maximum case, the error case, and the case where an
-   optional input is absent. A spec that says "return 400 with a detail message for invalid
-   UTF-8" needs a test that sends invalid UTF-8 and checks both the status code and the message
-   body. A spec that says "accept any version no newer than installed" needs a test for the
-   equal-to-installed boundary and one for newer-than-installed.
+3. Edge and boundary coverage. The boundary cases matter: the empty case, the maximum case, the
+   error case, and the case where an optional input is absent. A spec that says "return 400 with
+   a detail message for invalid UTF-8" needs a test that sends invalid UTF-8 and checks both the
+   status code and the message body. But coverage is a property of the suite, not of each test:
+   a behavior is covered when any test in the suite, new or existing, probes its boundaries, and
+   one solid test can cover several boundaries at once. Report a gap as a single finding per
+   behavior, listing the missing boundaries, and flag it only when no existing test covers the
+   gap. Weigh completeness against volume: a suite that has grown far beyond the code it covers
+   is more likely over-tested than under-tested, and the fix is broader tests, not more of them.
 
 4. Fidelity. A test must not assert behavior the spec does not state. If the spec says "return
    the sorted list" and the test also asserts the list has exactly three elements (a property of

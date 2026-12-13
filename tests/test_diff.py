@@ -610,9 +610,11 @@ def test_cycle_fix_request_carries_findings_and_validation_evidence() -> None:
     assert '[tool:validation-results]' in request
     assert 'trace the violated contract to its root cause' in request
     # The repair must treat the finding as one instance of a class (fix the whole class, DRY),
-    # not make a minimal patch for the reported case.
+    # not make a minimal patch for the reported case, and prove the fix with one solid test
+    # rather than a regression test per representative form.
     assert 'whole class of similar defects' in request
-    assert 'regression tests covering the class' in request
+    assert 'proves the fix is correct: ideally one solid test if possible' in request
+    assert 'one per representative form' not in request
     assert 'one shared mechanism rather than an ' in request
     # And a finding the spec does not ground is rejected, never patched as a courtesy.
     assert 'a finding is confirmed only if it shows the ' in request
@@ -1950,6 +1952,9 @@ def test_implementor_prompt_covers_review_dimensions_and_pre_finish_audit() -> N
         assert facet in prompt
     assert 'audit before finishing' in prompt
     assert 'Report only checks that actually ran' in prompt
+    # The pre-finish audit caps the suite at 1-2x the code the change touches, so the repair
+    # tail stops growing the suite with a test per representative form.
+    assert '1-2x the size of the new or changed core code lines' in prompt
 
 
 def test_run_diff_safe_leaves_edits_uncommitted(tmp_path: Any, capsys: Any) -> None:

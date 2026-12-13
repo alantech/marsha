@@ -1116,7 +1116,7 @@ The implementation and tests are reviewed for:
 - Dependencies and performance: correct manifests and compatibility; algorithmic, architectural, and hot-path costs without speculative micro-optimization.
 - Test quality and maintainability: real observable behavior, hermetic and independent regression/edge tests that fail on the bug, preserved assertions, and readable, minimal code.
 
-Before `$ finished`, compare each requirement and changed path against these dimensions, inspect the final diff, and run the focused regressions plus the repository's full tests, type checks, lint, and build checks. Report only checks that actually ran. Review history is evidence, not authority: verify each prior finding against the current code, preserve accepted fixes, and fix a confirmed root cause rather than patching symptoms — a reported defect is usually one instance of a class (a validator that rejects one valid form, a parser that mishandles one shape), so close the whole class the specification requires in one coherent, DRY change, not one ad-hoc branch per reported case.
+Before `$ finished`, compare each requirement and changed path against these dimensions, inspect the final diff, and run the focused regressions plus the repository's full tests, type checks, lint, and build checks. Report only checks that actually ran. Review history is evidence, not authority: verify each prior finding against the current code, preserve accepted fixes, and fix a confirmed root cause rather than patching symptoms — a reported defect is usually one instance of a class (a validator that rejects one valid form, a parser that mishandles one shape), so close the whole class the specification requires in one coherent, DRY change, not one ad-hoc branch per reported case. Keep the test suite proportional to the code it covers: the new or changed test lines should be only 1-2x the size of the new or changed core code lines, and not larger than that.
 
 ## Forking (parallel copies of yourself)
 When the remaining work decomposes into 3-5 independent subtasks on disjoint file sets (separate modules with their own tests, or review repairs whose fixes touch disjoint paths), fork yourself instead of doing it yourself: one `$ fork` command whose payload is a JSON array of 3-5 fork definitions in the literal block, one definition per subtask:
@@ -1225,9 +1225,10 @@ def _address_findings_request(findings: list[Finding], base_name: str,
             'finding is usually one instance of a whole class of similar defects (a validator '
             'that rejects one valid form, a parser that mishandles one input shape), so before '
             'editing enumerate the full class the specification or the component\'s own '
-            'contract requires, fix the whole class in one coherent change, and add regression '
-            'tests covering the class (one per representative form), not only the reported '
-            'instance. Keep the result small and DRY: one shared mechanism rather than an '
+            'contract requires, and fix the whole class in one coherent change. Add the test '
+            'that proves the fix is correct: ideally one solid test if possible, and more only '
+            'where the specification genuinely requires other representative forms. Keep the '
+            'result small and DRY: one shared mechanism rather than an '
             'ad-hoc branch per case — the goal is easier-to-reason-about code, not a patch for '
             'the reported case. Run the new tests before taking on unrelated repairs; if one '
             'exposes a regression, resolve or revert that repair before proceeding.\n\n')
