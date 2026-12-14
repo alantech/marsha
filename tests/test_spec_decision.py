@@ -32,6 +32,10 @@ def test_principal_persona_file_loads() -> None:
     # a standardized interface that composes over one-off patches that drift.
     assert 'type system' in body
     assert 'by convention' in body
+    # For a corner case rare in the real world she favors simplicity and defers the
+    # heavier handling to a future issue, rather than building it speculatively.
+    assert 'rare in the real world' in body
+    assert 'deferred to a future issue' in body
 
 
 def test_stage_contract_names_payload_labels_and_terminal() -> None:

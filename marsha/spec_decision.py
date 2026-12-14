@@ -9,7 +9,10 @@ named persona file kept out of the reviewer registry). She reviews the work
 done so far in the working tree and returns a binding interpretation of the
 locked spec: a decision on the way forward, biased toward the less complicated
 and more easily extensible path — and, between comparable options, toward the
-one the type system enforces over the one that holds only by convention.
+one the type system enforces over the one that holds only by convention. For
+a corner case that is rare in the real world the bias flips to simplicity:
+the heavier handling is recorded as deferred to a future issue a real report
+would open, rather than built speculatively.
 
 A recorded decision is part of the contract from then on: the implementor, the
 review panel, the focused review-request, and the spec adjudicator all work
