@@ -4,9 +4,11 @@ It combines the design gate from `marsha refine --check` (reusing that command's
 resolution and analysis functions, not a subprocess), repository-aware implementation (an
 implementor agent that reads and edits the working tree and runs the project's validation),
 and a review gate over the implementation's working-tree changes before committing. A clean
-working tree is required and a fresh `marsha/<slug>` branch is created. In normal mode a commit
+working tree is required and a fresh `marsha/<slug>` branch is created (suffixed when the name is
+taken locally or by a same-named remote branch on a divergent lineage). In normal mode a commit
 is made only after validation and the review gate pass, then the branch is pushed and the pull
-request is created automatically; the branch's CI runs are polled, and a failed run's job logs
+request is created automatically (a non-fast-forward push is retried once under a suffixed
+branch name); the branch's CI runs are polled, and a failed run's job logs
 are fed back to the implementor as a new round of diff work (a fix commit pushed to the same
 branch) until all runs for the latest commit succeed, up to a fix-round cap. `--no-pr` keeps
 the previous behavior instead: an interactive PR proposal (accept/reject and the refine loop)
@@ -511,14 +513,49 @@ async def _branch_exists(name: str, cwd: str) -> bool:
     return rc == 0
 
 
-async def _unique_branch(base: str, cwd: str) -> str:
-    # `marsha/<slug>`, or a `-<n>` suffixed variant if that branch already exists.
-    if not await _branch_exists(base, cwd):
-        return base
+async def _remote_branch_tip(name: str, cwd: str) -> str | None:
+    # The tip sha of `origin/<name>` (or None when absent or unreachable);
+    # `git ls-remote` does not touch the local object store.
+    rc, out, _err = await _git('ls-remote', '--heads', 'origin', name, cwd=cwd)
+    if rc != 0 or not out.strip():
+        return None
+    return out.splitlines()[0].split()[0]
+
+
+async def _branch_free(name: str, base_ref: str, cwd: str) -> bool:
+    # A branch name is free when no local branch holds it and no `origin` branch
+    # holds it on a lineage the new branch would not fast-forward onto: a remote
+    # tip that is an ancestor of the base (e.g. an already-merged branch) stays
+    # reusable; a tip that is divergent, or unknown to this clone, does not.
+    if await _branch_exists(name, cwd):
+        return False
+    tip = await _remote_branch_tip(name, cwd)
+    if tip is None:
+        return True
+    rc, _o, _e = await _git('cat-file', '-e', f'{tip}^{{commit}}', cwd=cwd)
+    if rc != 0:
+        return False
+    rc, _o, _e = await _git('merge-base', '--is-ancestor', tip, base_ref, cwd=cwd)
+    return rc == 0
+
+
+async def _unique_branch(base: str, base_ref: str, cwd: str) -> str:
+    # `marsha/<slug>`, or a `-<n>` suffixed variant if the name is taken: locally,
+    # or on `origin` at a tip the new branch would not fast-forward onto.
+    candidate = base
     n = 2
-    while await _branch_exists(f'{base}-{n}', cwd):
+    while not await _branch_free(candidate, base_ref, cwd):
+        candidate = f'{base}-{n}'
         n += 1
-    return f'{base}-{n}'
+    return candidate
+
+
+async def _next_free_branch(taken: str, base_ref: str, cwd: str) -> str:
+    # The next `-<n>` suffixed variant of a taken branch name that is free.
+    n = 2
+    while not await _branch_free(f'{taken}-{n}', base_ref, cwd):
+        n += 1
+    return f'{taken}-{n}'
 
 
 async def _create_branch(name: str, base_ref: str, cwd: str) -> None:
@@ -1871,9 +1908,11 @@ async def _run_review_loop(
 
 async def _report(cwd: str, base_ref: str, short: str, ticket_id: str | None, *,
                   design: str, validation: str, review: str, commit: str,
-                  pr: str | None = None) -> None:
+                  pr: str | None = None,
+                  pr_note: str | None = None) -> None:
     # The human-readable summary: changed files plus the
-    # design/validation/review/commit results (and the PR, when one was created).
+    # design/validation/review/commit results (and the PR, when one was created,
+    # or why none was, when the automatic PR path degraded).
     print('\n' + '=' * 64)
     print('marsha diff — summary')
     print('=' * 64)
@@ -1888,6 +1927,8 @@ async def _report(cwd: str, base_ref: str, short: str, ticket_id: str | None, *,
     print(f'Commit: {commit}')
     if pr:
         print(f'PR: {pr}')
+    elif pr_note:
+        print(f'PR: not created ({pr_note})')
     from marsha.stats import format_cost
     print(format_cost())
 
@@ -2104,7 +2145,8 @@ async def _ci_failure_logs(cwd: str, failed: list[dict[str, Any]]) -> str:
 
 
 async def _create_pr_and_wait_ci(
-        cwd: str, branch: str, base_name: str, pr_title: str, pr_body: str,
+        cwd: str, branch: str, base_name: str, base_ref: str,
+        pr_title: str, pr_body: str,
         impl_ctx: tools.ToolContext, impl_model: str, validation_cmd: str,
         spec_text: str, review_result: str, max_failures: int, debug: bool,
         implementor_history: list[dict[str, str]],
@@ -2112,26 +2154,44 @@ async def _create_pr_and_wait_ci(
         *,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         now_fn: Callable[[], float] = time.monotonic,
-) -> tuple[int, str | None]:
+) -> tuple[int, str | None, str]:
     # Push the branch, create the pull request, and watch the branch's CI until
     # all runs for the latest commit succeed. A failed run is fed back to the
     # implementor as a bounded fix round (the fix is committed and pushed, and
-    # polling continues with the new HEAD). When the push or the PR cannot be
-    # made (no origin remote, push failure, gh missing or unauthenticated) the
-    # run degrades gracefully: the proposal and the manual commands are printed
-    # and (0, None) is returned — the run itself succeeded; the work is
-    # committed locally.
+    # polling continues with the new HEAD). A non-fast-forward push (a
+    # same-named remote branch on a divergent lineage) is retried once under a
+    # suffixed branch name. When the push or the PR still cannot be made (no
+    # origin remote, push failure, gh missing or unauthenticated) the run
+    # degrades gracefully: the proposal and the manual commands are printed and
+    # (0, None, reason) is returned — the run itself succeeded; the work is
+    # committed locally. The result is (exit, pr_url, note): note is the degrade
+    # reason, or '' otherwise.
     rc, out, _err = await _git('remote', cwd=cwd)
     remotes = {line.strip() for line in out.splitlines() if line.strip()}
     if rc != 0 or 'origin' not in remotes:
-        _print_manual_pr(branch, base_name, pr_title, pr_body,
-                         'the repository has no `origin` remote')
-        return (0, None)
+        reason = 'the repository has no `origin` remote'
+        _print_manual_pr(branch, base_name, pr_title, pr_body, reason)
+        return (0, None, reason)
     rc, _o, err = await _git('push', '-u', 'origin', branch, cwd=cwd, timeout=300)
+    if rc != 0 and 'non-fast-forward' in err:
+        # The remote branch of this name is on a divergent lineage (it appeared
+        # after the name check, or its tip was unknown to this clone): retry
+        # once under a suffixed branch name before degrading to manual.
+        new_branch = await _next_free_branch(branch, base_ref, cwd)
+        rc2, _o2, err2 = await _git('branch', '-m', branch, new_branch, cwd=cwd)
+        if rc2 != 0:
+            reason = f'git push failed: {" ".join(err.split()) or "unknown error"}'
+            _print_manual_pr(branch, base_name, pr_title, pr_body, reason)
+            return (0, None, reason)
+        print(f'[diff] Remote `{branch}` is on a divergent lineage; '
+              f'pushing as `{new_branch}` instead.')
+        branch = new_branch
+        rc, _o, err = await _git('push', '-u', 'origin', branch, cwd=cwd,
+                                 timeout=300)
     if rc != 0:
-        _print_manual_pr(branch, base_name, pr_title, pr_body,
-                         f'git push failed: {err.strip() or "unknown error"}')
-        return (0, None)
+        reason = f'git push failed: {" ".join(err.split()) or "unknown error"}'
+        _print_manual_pr(branch, base_name, pr_title, pr_body, reason)
+        return (0, None, reason)
     print(f'[diff] Pushed `{branch}` to origin.')
     pushed_at = now_fn()
     # Create the pull request: `gh pr create` as an argv list through
@@ -2170,7 +2230,7 @@ async def _create_pr_and_wait_ci(
                 pass
     if pr_url is None:
         _print_manual_pr(branch, base_name, pr_title, pr_body, reason)
-        return (0, None)
+        return (0, None, reason)
     print(f'[diff] Created pull request: {pr_url}')
     # Poll CI: wait for all runs of the latest commit to complete; a failed run
     # becomes a bounded fix round.
@@ -2197,7 +2257,7 @@ async def _create_pr_and_wait_ci(
                 if now_fn() - pushed_at >= CI_NO_RUNS_STALL_SECONDS:
                     print(f'[diff] CI: no CI runs detected on this branch after '
                           f'{CI_NO_RUNS_STALL_SECONDS // 60} minutes; nothing to wait for.')
-                    return (0, pr_url)
+                    return (0, pr_url, '')
                 print(f'[diff] CI: no runs yet for {short}; '
                       f'checking again in {CI_POLL_SECONDS}s')
                 await sleep_fn(CI_POLL_SECONDS)
@@ -2212,13 +2272,13 @@ async def _create_pr_and_wait_ci(
                       if r.get('conclusion') not in ('success', 'neutral', 'skipped')]
             if not failed:
                 print(f'[diff] CI: all runs passed for {short}.')
-                return (0, pr_url)
+                return (0, pr_url, '')
             if fix_rounds >= CI_FIX_MAX_ROUNDS:
                 failing = ', '.join(str(r.get('displayName', '?'))
                                     for r in failed)
                 print(f'[diff] CI: still failing after {CI_FIX_MAX_ROUNDS} fix round(s) '
                       f'({failing}). Pull request: {pr_url}')
-                return (1, pr_url)
+                return (1, pr_url, '')
             fix_rounds += 1
             names = [str(r.get('displayName', '?')) for r in failed]
             print(f'[diff] CI: failing run(s) for {short}: {", ".join(names)}; '
@@ -2232,11 +2292,11 @@ async def _create_pr_and_wait_ci(
             except (tools.ToolFailureLimitExceeded, KeyboardInterrupt) as e:
                 print(f'error: CI fix round {fix_rounds} was interrupted: {e}. '
                       f'Pull request: {pr_url}', file=sys.stderr)
-                return (1, pr_url)
+                return (1, pr_url, '')
             except Exception as e:
                 print(f'error: CI fix round {fix_rounds} failed: {e}. '
                       f'Pull request: {pr_url}', file=sys.stderr)
-                return (1, pr_url)
+                return (1, pr_url, '')
             # Mirror the review loop's validation step: the project's validation
             # command must pass before the fix commit is made.
             checks: list[ValidationCheck] = []
@@ -2252,7 +2312,7 @@ async def _create_pr_and_wait_ci(
                     print(f'error: the CI fix did not make the validation command '
                           f'`{validation_cmd}` pass; the fix was not committed or pushed. '
                           f'Pull request: {pr_url}', file=sys.stderr)
-                    return (1, pr_url)
+                    return (1, pr_url, '')
                 validation_passes += 1
                 try:
                     await _run_implementor(
@@ -2266,11 +2326,11 @@ async def _create_pr_and_wait_ci(
                 except (tools.ToolFailureLimitExceeded, KeyboardInterrupt) as e:
                     print(f'error: the CI fix validation repair was interrupted: {e}. '
                           f'Pull request: {pr_url}', file=sys.stderr)
-                    return (1, pr_url)
+                    return (1, pr_url, '')
                 except Exception as e:
                     print(f'error: the CI fix validation repair failed: {e}. '
                           f'Pull request: {pr_url}', file=sys.stderr)
-                    return (1, pr_url)
+                    return (1, pr_url, '')
             follow_title = f'ci-fix: {", ".join(names[:2])}'
             follow_body = _pr_title_and_body(
                 follow_title, spec_text, validation_cmd, review_result,
@@ -2281,20 +2341,20 @@ async def _create_pr_and_wait_ci(
             except (Exception, KeyboardInterrupt) as e:
                 print(f'error: the CI fix could not be committed or pushed: {e}. '
                       f'Pull request: {pr_url}', file=sys.stderr)
-                return (1, pr_url)
+                return (1, pr_url, '')
             if rc != 0:
                 print(f'error: git push of the CI fix failed: {err.strip()}. '
                       f'Pull request: {pr_url}', file=sys.stderr)
-                return (1, pr_url)
+                return (1, pr_url, '')
             print(f'[diff] Pushed the CI fix commit to `{branch}`.')
     except KeyboardInterrupt:
         print(f'[diff] CI: interrupted before all runs for the latest commit '
               f'were green; the pull request is at {pr_url}.', file=sys.stderr)
-        return (1, pr_url)
+        return (1, pr_url, '')
     except PrimaryValidationUnavailable as e:
         print(f'error: the CI fix validation could not run ({e}); the fix was not '
               f'committed or pushed. Pull request: {pr_url}', file=sys.stderr)
-        return (1, pr_url)
+        return (1, pr_url, '')
 
 
 # --- orchestrator (async) -----------------------------------------------
@@ -2426,7 +2486,7 @@ async def run_diff(
                   'changes and re-run.', file=sys.stderr)
             return 1
         base_name, base_ref = await default_branch(cwd)
-        branch = await _unique_branch(f'marsha/{_slugify(title)}', cwd)
+        branch = await _unique_branch(f'marsha/{_slugify(title)}', base_ref, cwd)
         await _create_branch(branch, base_ref, cwd)
         print(
             f'Created and checked out branch `{branch}` (based on `{base_name}`).')
@@ -2615,10 +2675,10 @@ async def run_diff(
                       validation=validation, review=review_result,
                       commit=f'{commit_sha} ({commit_title})')
         return exit_code
-    ci_exit, pr_url = await _create_pr_and_wait_ci(
-        cwd, branch, base_name, commit_title, _commit_body, impl_ctx, impl_model,
-        validation_cmd, impl_spec, review_result, max_tool_failure, debug,
-        implementor_history, impl_reasoning=impl_reasoning)
+    ci_exit, pr_url, pr_note = await _create_pr_and_wait_ci(
+        cwd, branch, base_name, base_ref, commit_title, _commit_body, impl_ctx,
+        impl_model, validation_cmd, impl_spec, review_result, max_tool_failure,
+        debug, implementor_history, impl_reasoning=impl_reasoning)
     if ci_exit != 0:
         await _report(cwd, base_ref, short, ticket_id, design='locked',
                       validation=validation, review=review_result,
@@ -2628,5 +2688,6 @@ async def run_diff(
         return 1
     await _report(cwd, base_ref, short, ticket_id, design='locked',
                   validation=validation, review=review_result,
-                  commit=f'{commit_sha} ({commit_title})', pr=pr_url)
+                  commit=f'{commit_sha} ({commit_title})', pr=pr_url,
+                  pr_note=pr_note or None)
     return 0

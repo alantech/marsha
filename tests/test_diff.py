@@ -3024,6 +3024,70 @@ def test_review_loop_rejections_survive_finished_clear_into_history_and_adjudica
     assert adjudicate.await_args.args[3] == re_raised
 
 
+# --- branch name selection (local + remote) --------------------------------
+
+
+def test_unique_branch_avoids_divergent_remote_branch(tmp_path: Any) -> None:
+    # A remote branch whose tip is unknown to this clone (a divergent lineage,
+    # e.g. a stale branch from an earlier run) takes a suffixed name up front.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    real_git = review._git
+
+    async def fake_git(*args: str, **kwargs: Any) -> Any:
+        if args and args[0] == 'ls-remote':
+            assert args[1:3] == ('--heads', 'origin')
+            if args[3] == 'marsha/spec':
+                return (0, 'e45a350f1f7966daeb0deb5cb7a3f11fd529083c\t'
+                           'refs/heads/marsha/spec\n', '')
+            return (0, '', '')
+        if args and args[0] == 'cat-file':
+            return (128, '', 'fatal: bad object')  # tip unknown to this clone
+        return await real_git(*args, **kwargs)
+
+    with patch.object(diff, '_git', new=fake_git):
+        name = asyncio.run(diff._unique_branch('marsha/spec', 'HEAD', p))
+
+    assert name == 'marsha/spec-2'
+
+
+def test_unique_branch_reuses_merged_remote_branch(tmp_path: Any) -> None:
+    # A remote branch whose tip is an ancestor of the base (an already-merged
+    # branch) fast-forwards cleanly and keeps its name.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    head = _git_out(p, 'rev-parse', 'HEAD')
+    real_git = review._git
+
+    async def fake_git(*args: str, **kwargs: Any) -> Any:
+        if args and args[0] == 'ls-remote':
+            return (0, f'{head}\trefs/heads/marsha/spec\n', '')
+        return await real_git(*args, **kwargs)
+
+    with patch.object(diff, '_git', new=fake_git):
+        name = asyncio.run(diff._unique_branch('marsha/spec', 'HEAD', p))
+
+    assert name == 'marsha/spec'
+
+
+def test_unique_branch_still_avoids_local_branches(tmp_path: Any) -> None:
+    # A locally taken name takes a suffixed variant even with no remote branch.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    _git_out(p, 'branch', 'marsha/spec')
+    real_git = review._git
+
+    async def fake_git(*args: str, **kwargs: Any) -> Any:
+        if args and args[0] == 'ls-remote':
+            return (0, '', '')
+        return await real_git(*args, **kwargs)
+
+    with patch.object(diff, '_git', new=fake_git):
+        name = asyncio.run(diff._unique_branch('marsha/spec', 'HEAD', p))
+
+    assert name == 'marsha/spec-2'
+
+
 # --- automatic PR + CI feedback loop (default mode) ------------------------
 
 
@@ -3122,6 +3186,68 @@ def test_run_diff_auto_pr_happy_path(tmp_path: Any, capsys: Any) -> None:
     assert prompts['n'] == 0  # no interactive read_line prompt occurred
     assert push_calls == [('push', '-u', 'origin', 'marsha/spec')]
     assert sleeps == [diff.CI_POLL_SECONDS]  # one interval between the two polls
+
+
+def test_run_diff_push_rejected_retries_with_suffixed_branch(
+        tmp_path: Any, capsys: Any) -> None:
+    # A non-fast-forward push (a same-named remote branch on a divergent
+    # lineage, e.g. a stale branch from an earlier run) is retried once under a
+    # suffixed branch name: the local branch is renamed, the PR is opened
+    # against the new name, and the run exits 0.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/44'
+    push_calls: list[tuple[str, ...]] = []
+    nff = ('To github.com:example/repo\n'
+           ' ! [rejected]        marsha/spec -> marsha/spec (non-fast-forward)\n'
+           "error: failed to push some refs to 'github.com:example/repo'\n")
+
+    async def fake_git(*args: str, **kwargs: Any) -> Any:
+        if args and args[0] == 'push':
+            push_calls.append(args)
+            if len(push_calls) == 1:
+                return (1, '', nff)
+            return (0, '', '')
+        if args and args[0] == 'remote':
+            return (0, 'origin', '')
+        return await review._git(*args, **kwargs)
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        assert args[:2] == ('run', 'list')
+        head = _git_out(p, 'rev-parse', 'HEAD')
+        runs = [{'databaseId': 1, 'displayName': 'Lint', 'headSha': head,
+                 'status': 'completed', 'conclusion': 'success'}]
+        return (0, json.dumps(runs), '')
+
+    sleeps: list[float] = []
+    real_spawn = asyncio.create_subprocess_exec
+    real_ci = diff._create_pr_and_wait_ci
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+         patch.object(diff, '_run_implementor', new=_impl_creates_file), \
+         patch.object(diff, '_review_gate', new=_clean_review), \
+         patch.object(diff, '_git', new=fake_git), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))), \
+         patch.object(diff, '_create_pr_and_wait_ci', new=_fast_ci(real_ci, sleeps)):
+        with _chdir(p):
+            rc = asyncio.run(
+                diff.run_diff(_args(source=_spec_path(p), review_cycles=1),
+                              read_line=_no_prompt))
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert push_calls == [('push', '-u', 'origin', 'marsha/spec'),
+                          ('push', '-u', 'origin', 'marsha/spec-2')]
+    assert 'divergent lineage' in out
+    assert f'PR: {url}' in out  # the retry succeeded; the summary points at the PR
+    # The local branch was renamed; the commit is intact.
+    branches = _git_out(p, 'branch', '--format=%(refname:short)').splitlines()
+    assert 'marsha/spec-2' in branches
+    assert 'marsha/spec' not in branches
 
 
 def test_run_diff_ci_failure_triggers_fix_round(tmp_path: Any, capsys: Any) -> None:
@@ -3292,7 +3418,8 @@ def test_run_diff_auto_pr_degrades_when_gh_missing(tmp_path: Any, capsys: Any) -
     assert '## Validation' in out  # the full proposal body was printed
     assert 'git push -u origin marsha/spec' in out  # the manual instructions
     assert 'gh pr create --base main --head marsha/spec' in out
-    assert 'PR: ' not in out  # the summary has no PR line
+    assert 'PR: not created (' in out  # the degrade is surfaced in the summary
+    assert 'PR: https' not in out  # ...but no PR URL was created
     assert push_calls == [('push', '-u', 'origin', 'marsha/spec')]
     # The work is committed locally.
     assert len(_git_out(p, 'log', '--oneline').splitlines()) == 2
@@ -3329,15 +3456,16 @@ def test_ci_polling_no_runs_stalls_to_success(tmp_path: Any, capsys: Any) -> Non
                       new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
          patch.object(diff, 'run_subprocess',
                       new=AsyncMock(return_value=(url + '\n', ''))):
-        code, pr_url = asyncio.run(
+        code, pr_url, note = asyncio.run(
             diff._create_pr_and_wait_ci(
-                p, 'marsha/spec', 'main', 'Implement X', 'body text',
+                p, 'marsha/spec', 'main', 'HEAD', 'Implement X', 'body text',
                 tools.ToolContext(phase='implement'), 'test-model', 'pytest -q',
                 'spec', 'clean', 10, False, [],
                 sleep_fn=fast_sleep, now_fn=now))
 
     assert code == 0
     assert pr_url == url
+    assert note == ''  # no degrade: the PR was created
     out = capsys.readouterr().out
     assert 'no CI runs detected on this branch' in out
     assert sleeps == [diff.CI_POLL_SECONDS]  # one wait before the stall gave up
