@@ -771,13 +771,14 @@ def _nit_finding(name: str, label: str) -> Finding:
             'support': ''}
 
 
-def test_review_loop_nit_only_tail_skips_verification_panel() -> None:
+def test_review_loop_nit_only_tail_verifies_repair_with_panel() -> None:
     # When only NITs remain, the harness repairs them and verifies the repair with the
-    # validation checkpoint alone: the panel that found the nits is the last panel pass.
+    # checkpoint plus one more panel pass: the panel that found the nits last saw the
+    # PRE-repair tree, so the repaired tree gets its own clean review before the run ends.
     from marsha.diff_validation import ValidationCheck, ValidationMetaResult
 
     nits = [_nit_finding('Cleo', 'A1'), _nit_finding('Rosa', 'B2')]
-    panel = AsyncMock(side_effect=[nits])
+    panel = AsyncMock(side_effect=[nits, []])
     meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
     repair_requests: list[str] = []
 
@@ -804,7 +805,7 @@ def test_review_loop_nit_only_tail_skips_verification_panel() -> None:
             'test-model', 5, False, False, 'pytest -q', True, 'constraints', 3))
 
     assert clean and remaining == [] and final_checks == checks
-    assert panel.await_count == 1  # no verification panel after the tail repair
+    assert panel.await_count == 2  # the tail repair was verified by a second panel pass
     assert len(repair_requests) == 1
     assert 'the A1 cleanup nit' in repair_requests[0]
     assert 'the B2 cleanup nit' in repair_requests[0]
@@ -854,10 +855,10 @@ def test_review_loop_nit_with_minor_keeps_verification_panel() -> None:
 
 def test_review_loop_nit_only_tail_at_cycle_cap() -> None:
     # The tail applies at the final cycle too: a lone NIT at the cap is repaired and
-    # checkpoint-verified instead of failing the run unverified.
+    # verified (checkpoint plus a panel pass) instead of failing the run unverified.
     from marsha.diff_validation import ValidationCheck, ValidationMetaResult
 
-    panel = AsyncMock(side_effect=[[_nit_finding('Sage', 'D4')]])
+    panel = AsyncMock(side_effect=[[_nit_finding('Sage', 'D4')], []])
     meta = AsyncMock(return_value=ValidationMetaResult([], [], 'resolved'))
     repair_requests: list[str] = []
 
@@ -884,7 +885,7 @@ def test_review_loop_nit_only_tail_at_cycle_cap() -> None:
             'test-model', 5, False, False, 'pytest -q', True, 'constraints', 1))
 
     assert clean and remaining == [] and final_checks == checks
-    assert panel.await_count == 1
+    assert panel.await_count == 2  # the final-cycle tail still verifies with the panel
     assert len(repair_requests) == 1
     assert 'the D4 cleanup nit' in repair_requests[0]
 
@@ -3391,6 +3392,155 @@ def test_run_diff_ci_fix_rounds_capped(tmp_path: Any, capsys: Any) -> None:
     assert len(push_calls) == 1 + diff.CI_FIX_MAX_ROUNDS
 
 
+def test_run_diff_ci_fix_dirty_review_gate_blocks_commit(
+        tmp_path: Any, capsys: Any) -> None:
+    # A CI fix the review gate does not clear — not even after one bounded
+    # repair — is neither committed nor pushed (the contract commits only on a
+    # clean review pass), and the run exits 1 with the PR URL.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/47'
+    push_calls: list[tuple[str, ...]] = []
+    requests: list[str] = []
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        if args[:2] == ('run', 'list'):
+            head = _git_out(p, 'rev-parse', 'HEAD')
+            runs = [{'databaseId': 51, 'displayTitle': 'Lint', 'headSha': head,
+                     'status': 'completed', 'conclusion': 'failure'}]
+            return (0, json.dumps(runs), '')
+        if args[:2] == ('run', 'view'):
+            return (0, 'FAIL lint\n', '')
+        raise AssertionError(f'unexpected gh call: {args}')
+
+    gate_calls = {'n': 0}
+
+    async def dirty_gate(*a: Any, **k: Any) -> list[Any]:
+        # The initial review pass is clean; every gate on the CI fix (the first
+        # and the post-repair one) finds the defect.
+        gate_calls['n'] += 1
+        if gate_calls['n'] == 1:
+            return []
+        return [{'name': 'r', 'label': 'L', 'severity': 'MAJOR',
+                 'location': 'impl.txt:1', 'desc': 'the fix is wrong',
+                 'support': 'grounded'}]
+
+    async def implementor(ctx: tools.ToolContext, request: str, *a: Any,
+                          **k: Any) -> str:
+        requests.append(request)
+        with open(os.path.join(p, 'impl.txt'), 'a') as f:
+            f.write('x\n')
+        _complete_test_todos(ctx)
+        return 'done'
+
+    sleeps: list[float] = []
+    real_spawn = asyncio.create_subprocess_exec
+    real_ci = diff._create_pr_and_wait_ci
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+         patch.object(diff, '_run_implementor', new=implementor), \
+         patch.object(diff, '_review_gate', new=dirty_gate), \
+         patch.object(diff, '_git', new=_ci_push_git(push_calls)), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))), \
+         patch.object(diff, '_create_pr_and_wait_ci', new=_fast_ci(real_ci, sleeps)):
+        with _chdir(p):
+            rc = asyncio.run(
+                diff.run_diff(_args(source=_spec_path(p), review_cycles=1),
+                              read_line=_no_prompt))
+
+    assert rc == 1
+    # One CI fix round ran, the gate found the defect, one repair ran with the
+    # finding in the request, and the post-repair gate was still dirty.
+    gate_calls_n = gate_calls['n']
+    assert gate_calls_n == 3  # initial pass + fix gate + post-repair gate
+    assert len([r for r in requests if '[tool:ci-failure]' in r]) == 1
+    assert any('the fix is wrong' in r for r in requests)  # the repair request
+    # No fix commit (spec + implementation only) and no second push.
+    assert len(_git_out(p, 'log', '--oneline').splitlines()) == 2
+    assert push_calls == [('push', '-u', 'origin', 'marsha/spec')]
+    captured = capsys.readouterr()
+    assert 'did not pass the review gate after repair' in captured.err
+    assert f'CI not green: {url}' in captured.out  # the summary points at the PR
+
+
+def test_run_diff_ci_fix_review_gate_repair_then_commit(
+        tmp_path: Any, capsys: Any) -> None:
+    # A CI fix the review gate initially does not clear gets one bounded
+    # repair; when the post-repair gate is clean the fix is committed and
+    # pushed like any other fix round, and the next green poll exits 0.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/48'
+    push_calls: list[tuple[str, ...]] = []
+    requests: list[str] = []
+    run_list_calls = {'n': 0}
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        if args[:2] == ('run', 'list'):
+            run_list_calls['n'] += 1
+            head = _git_out(p, 'rev-parse', 'HEAD')
+            if run_list_calls['n'] == 1:
+                runs = [{'databaseId': 61, 'displayTitle': 'Lint', 'headSha': head,
+                         'status': 'completed', 'conclusion': 'failure'}]
+            else:
+                runs = [{'databaseId': 71, 'displayTitle': 'Lint', 'headSha': head,
+                         'status': 'completed', 'conclusion': 'success'}]
+            return (0, json.dumps(runs), '')
+        if args[:2] == ('run', 'view'):
+            return (0, 'FAIL lint\n', '')
+        raise AssertionError(f'unexpected gh call: {args}')
+
+    gate_calls = {'n': 0}
+    fix_finding = {'name': 'r', 'label': 'L', 'severity': 'MAJOR',
+                   'location': 'impl.txt:1', 'desc': 'the fix is wrong',
+                   'support': 'grounded'}
+
+    async def repair_gate(*a: Any, **k: Any) -> list[Any]:
+        # Initial review pass clean; the fix gate finds the defect; the
+        # post-repair gate is clean.
+        gate_calls['n'] += 1
+        return [fix_finding] if gate_calls['n'] == 2 else []
+
+    async def implementor(ctx: tools.ToolContext, request: str, *a: Any,
+                          **k: Any) -> str:
+        requests.append(request)
+        with open(os.path.join(p, 'impl.txt'), 'a') as f:
+            f.write('x\n')
+        _complete_test_todos(ctx)
+        return 'done'
+
+    sleeps: list[float] = []
+    real_spawn = asyncio.create_subprocess_exec
+    real_ci = diff._create_pr_and_wait_ci
+
+    with patch.object(diff, 'analyze_spec', new=_locked_analyze), \
+         patch.object(diff, '_run_implementor', new=implementor), \
+         patch.object(diff, '_review_gate', new=repair_gate), \
+         patch.object(diff, '_git', new=_ci_push_git(push_calls)), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))), \
+         patch.object(diff, '_create_pr_and_wait_ci', new=_fast_ci(real_ci, sleeps)):
+        with _chdir(p):
+            rc = asyncio.run(
+                diff.run_diff(_args(source=_spec_path(p), review_cycles=1),
+                              read_line=_no_prompt))
+
+    assert rc == 0
+    assert gate_calls['n'] == 3  # initial pass + fix gate + post-repair gate
+    # The repair ran with the finding, and the fix was committed + pushed.
+    assert any('the fix is wrong' in r for r in requests)
+    assert _git_out(p, 'log', '-1', '--pretty=%s').startswith('ci-fix: Lint')
+    assert push_calls == [('push', '-u', 'origin', 'marsha/spec'), ('push',)]
+    assert f'PR: {url}' in capsys.readouterr().out
+
+
 def test_run_diff_auto_pr_degrades_when_gh_missing(tmp_path: Any, capsys: Any) -> None:
     # gh is missing: the run degrades gracefully — the full proposal and the
     # manual commands are printed, and the run exits 0 with the work committed
@@ -3480,8 +3630,9 @@ def test_ci_polling_query_failure_reports_unverified(
         tmp_path: Any, capsys: Any) -> None:
     # Every `gh run list` poll errors (as a rejected JSON field does with a
     # real gh): the stall must not claim "nothing to wait for". It reports
-    # that the CI status could not be verified and the run stays green — the
-    # branch was pushed and the PR was created.
+    # that the CI status could not be verified, and the run FAILS (non-zero
+    # exit): the CI polling gate did not complete, so the run cannot claim
+    # success even though the branch was pushed and the PR was created.
     p = str(tmp_path)
     _git_repo(p, {'spec.mrsh': _mrsh_spec()})
     url = 'https://github.com/example/repo/pull/46'
@@ -3517,7 +3668,7 @@ def test_ci_polling_query_failure_reports_unverified(
                 'spec', 'clean', 10, False, [],
                 sleep_fn=fast_sleep, now_fn=now))
 
-    assert code == 0
+    assert code == 1  # the CI gate could not be verified: the run fails
     assert pr_url == url
     assert note == ''  # no degrade: the PR was created
     out = capsys.readouterr().out

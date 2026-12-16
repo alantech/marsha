@@ -1822,10 +1822,12 @@ async def _run_review_loop(
             if tools.todo_list_ready(impl_ctx):
                 return True, [], checks
             active = _todo_findings(impl_ctx)
-        # NIT-only tail: a handful of nits is not worth billing the full panel to re-verify.
-        # Repair them below and re-run the validation checkpoint; a clean checkpoint ends the
-        # run without the next cycle's panel. A MINOR or MAJOR anywhere in the open set (or a
-        # failing validator, which is a MAJOR finding) keeps the normal loop.
+        # NIT-only tail: a handful of nits is not worth a full repair cycle. Repair them
+        # below and verify the repair with the checkpoint plus one more panel pass: the
+        # panel last saw the PRE-repair tree, and the contract commits only on a clean
+        # review pass, so a clean checkpoint alone does not end the run. A MINOR or MAJOR
+        # anywhere in the open set (or a failing validator, which is a MAJOR finding)
+        # keeps the normal loop.
         nit_tail = (
             bool(active)
             and len(active) <= NIT_TAIL_MAX_FINDINGS
@@ -1862,10 +1864,12 @@ async def _run_review_loop(
                 f'review repair failed: {error}') from error
         if nit_tail:
             # Verify the nit repair with the same checkpoint the next cycle would have run
-            # before its panel: todo gate plus validation (with the bounded fix passes). A
-            # clean checkpoint is the run's end: the nits are fixed and validation passes, so
-            # there is nothing left for the panel to verify. A broken repair falls through to
-            # the ordinary loop, where the next cycle's panel re-runs as usual.
+            # before its panel: todo gate plus validation (with the bounded fix passes). The
+            # checkpoint alone does not end the run, though: the panel last saw the PRE-repair
+            # tree, and the contract commits only on a clean review pass, so a clean
+            # checkpoint still owes the repaired tree its own panel pass. A broken repair (or
+            # a panel that is not clean) falls through to the ordinary loop, where the next
+            # cycle re-runs as usual.
             try:
                 tail_ready, tail_checks, _tail_findings = \
                     await prepare_review_checkpoint(cycle)
@@ -1879,11 +1883,25 @@ async def _run_review_loop(
                 raise ImplementorFailed(
                     f'nit-tail re-validation failed: {error}') from error
             if tail_ready:
-                log(f'diff: cycle {cycle}/{review_cycles}: '
-                    f'{len(active)} NIT-only finding(s) repaired and the validation '
-                    'checkpoint is clean; skipping the verification panel')
-                return True, [], tail_checks
-            if cycle == review_cycles:
+                tail_findings = await _review_gate(
+                    cwd, base_name, base_ref, spec_text, model, debug,
+                    constraints=constraints,
+                    validation_report=_validation_report(tail_checks),
+                    review_history=list(review_history), no_network=safe,
+                    reasoning_effort=effective_review_reasoning,
+                    spec_decisions=list(impl_ctx.spec_decisions))
+                if not tail_findings:
+                    log(f'diff: cycle {cycle}/{review_cycles}: '
+                        f'{len(active)} NIT-only finding(s) repaired and the '
+                        'verification panel is clean; the run ends')
+                    return True, [], tail_checks
+                # The repair failed or introduced findings: hand the tree back to the
+                # ordinary loop (the next cycle's panel re-raises them on the same tree;
+                # on the final cycle the loop ends and reports them).
+                active = tail_findings
+                if cycle == review_cycles:
+                    return False, active, tail_checks
+            elif cycle == review_cycles:
                 return False, active, tail_checks
         # Record this cycle for the reviewers' next pass: the panel's findings with the
         # implementor's disposition of each — a rejected item keeps its reason; everything else
@@ -2151,21 +2169,27 @@ async def _create_pr_and_wait_ci(
         spec_text: str, review_result: str, max_failures: int, debug: bool,
         implementor_history: list[dict[str, str]],
         impl_reasoning: str | None = None,
+        safe: bool = False, constraints: str = '',
+        review_model: str | None = None, review_reasoning: str | None = None,
         *,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         now_fn: Callable[[], float] = time.monotonic,
 ) -> tuple[int, str | None, str]:
     # Push the branch, create the pull request, and watch the branch's CI until
     # all runs for the latest commit succeed. A failed run is fed back to the
-    # implementor as a bounded fix round (the fix is committed and pushed, and
-    # polling continues with the new HEAD). A non-fast-forward push (a
+    # implementor as a bounded fix round; the fix must pass the project's
+    # validation command AND the review gate before it is committed and pushed
+    # (the PR contract commits only on a clean review pass), and polling then
+    # continues with the new HEAD. A non-fast-forward push (a
     # same-named remote branch on a divergent lineage) is retried once under a
     # suffixed branch name. When the push or the PR still cannot be made (no
     # origin remote, push failure, gh missing or unauthenticated) the run
     # degrades gracefully: the proposal and the manual commands are printed and
     # (0, None, reason) is returned — the run itself succeeded; the work is
     # committed locally. The result is (exit, pr_url, note): note is the degrade
-    # reason, or '' otherwise.
+    # reason, or '' otherwise. exit is non-zero when a failed run could not be
+    # fixed within the round budget, or when the CI status could not be
+    # verified at all (every poll errored).
     rc, out, _err = await _git('remote', cwd=cwd)
     remotes = {line.strip() for line in out.splitlines() if line.strip()}
     if rc != 0 or 'origin' not in remotes:
@@ -2271,14 +2295,17 @@ async def _create_pr_and_wait_ci(
             if not runs:
                 if now_fn() - pushed_at >= CI_NO_RUNS_STALL_SECONDS:
                     if poll_failures == polls:
+                        # Every poll errored: the CI gate could not be verified at all.
+                        # That is a failure, not a green run — a zero exit would report
+                        # success without the polling gate having completed.
                         print(f'[diff] CI: could not verify the CI status: gh run '
                               f'list failed on every one of the {polls} poll(s) '
                               f'(last error: {last_poll_error}). Check the pull '
                               f'request: {pr_url}')
-                    else:
-                        print(f'[diff] CI: no CI runs detected on this branch '
-                              f'after {CI_NO_RUNS_STALL_SECONDS // 60} minutes; '
-                              f'nothing to wait for.')
+                        return (1, pr_url, '')
+                    print(f'[diff] CI: no CI runs detected on this branch '
+                          f'after {CI_NO_RUNS_STALL_SECONDS // 60} minutes; '
+                          f'nothing to wait for.')
                     return (0, pr_url, '')
                 print(f'[diff] CI: no runs yet for {short}; '
                       f'checking again in {CI_POLL_SECONDS}s')
@@ -2320,38 +2347,97 @@ async def _create_pr_and_wait_ci(
                       f'Pull request: {pr_url}', file=sys.stderr)
                 return (1, pr_url, '')
             # Mirror the review loop's validation step: the project's validation
-            # command must pass before the fix commit is made.
-            checks: list[ValidationCheck] = []
-            validation_passes = 0
-            while True:
-                checks = await _run_validation_cycle(
-                    cwd, validation_cmd, debug, False, True)
-                failures = _validation_findings(checks)
-                _sync_validation_todos(impl_ctx, failures)
-                if not failures:
-                    break
-                if validation_passes >= MAX_VALIDATION_FIX_PASSES:
-                    print(f'error: the CI fix did not make the validation command '
-                          f'`{validation_cmd}` pass; the fix was not committed or pushed. '
-                          f'Pull request: {pr_url}', file=sys.stderr)
-                    return (1, pr_url, '')
-                validation_passes += 1
-                try:
+            # command must pass before the fix commit is made. Failures get bounded
+            # implementor repair passes; the review repair below re-runs this same
+            # step, so it lives in a local.
+
+            async def validated_checks() -> list[ValidationCheck] | None:
+                passes = 0
+                while True:
+                    cs = await _run_validation_cycle(
+                        cwd, validation_cmd, debug, False, True)
+                    failures = _validation_findings(cs)
+                    _sync_validation_todos(impl_ctx, failures)
+                    if not failures:
+                        return cs
+                    if passes >= MAX_VALIDATION_FIX_PASSES:
+                        return None
+                    passes += 1
                     await _run_implementor(
                         impl_ctx,
                         _cycle_fix_request(
-                            failures, checks, base_name, False, fix_rounds,
+                            failures, cs, base_name, False, fix_rounds,
                             todo_items=tools.format_todo_list(impl_ctx)),
                         impl_model, max_failures, debug,
                         history=implementor_history,
                         reasoning_effort=impl_reasoning)
+
+            try:
+                checks = await validated_checks()
+            except (tools.ToolFailureLimitExceeded, KeyboardInterrupt) as e:
+                print(f'error: the CI fix validation repair was interrupted: {e}. '
+                      f'Pull request: {pr_url}', file=sys.stderr)
+                return (1, pr_url, '')
+            except Exception as e:
+                print(f'error: the CI fix validation repair failed: {e}. '
+                      f'Pull request: {pr_url}', file=sys.stderr)
+                return (1, pr_url, '')
+            if checks is None:
+                print(f'error: the CI fix did not make the validation command '
+                      f'`{validation_cmd}` pass; the fix was not committed or pushed. '
+                      f'Pull request: {pr_url}', file=sys.stderr)
+                return (1, pr_url, '')
+            # The PR contract commits only on a clean review pass: the CI fix is new
+            # code the panel has not seen, so gate it before the fix commit. A dirty
+            # gate gets one bounded repair (implementor, then the validation step
+            # again, mirroring the review loop's repair step); a gate that is still
+            # dirty fails the round without committing or pushing.
+            fix_findings = await _review_gate(
+                cwd, base_name, base_ref, spec_text, review_model or impl_model,
+                debug, constraints=constraints,
+                validation_report=_validation_report(checks), no_network=safe,
+                reasoning_effort=review_reasoning,
+                spec_decisions=list(impl_ctx.spec_decisions))
+            if fix_findings:
+                print(f'[diff] CI fix round {fix_rounds}: the review gate found '
+                      f'{len(fix_findings)} finding(s) in the fix; repairing '
+                      'before the commit')
+                try:
+                    await _run_implementor(
+                        impl_ctx,
+                        _cycle_fix_request(
+                            fix_findings, checks, base_name, False, fix_rounds,
+                            todo_items=tools.format_todo_list(impl_ctx)),
+                        impl_model, max_failures, debug,
+                        history=implementor_history,
+                        reasoning_effort=impl_reasoning)
+                    repaired_checks = await validated_checks()
                 except (tools.ToolFailureLimitExceeded, KeyboardInterrupt) as e:
-                    print(f'error: the CI fix validation repair was interrupted: {e}. '
+                    print(f'error: the CI fix review repair was interrupted: {e}. '
                           f'Pull request: {pr_url}', file=sys.stderr)
                     return (1, pr_url, '')
                 except Exception as e:
-                    print(f'error: the CI fix validation repair failed: {e}. '
+                    print(f'error: the CI fix review repair failed: {e}. '
                           f'Pull request: {pr_url}', file=sys.stderr)
+                    return (1, pr_url, '')
+                if repaired_checks is None:
+                    print(f'error: the CI fix review repair did not keep the '
+                          f'validation command `{validation_cmd}` passing; the fix '
+                          f'was not committed or pushed. Pull request: {pr_url}',
+                          file=sys.stderr)
+                    return (1, pr_url, '')
+                checks = repaired_checks
+                fix_findings = await _review_gate(
+                    cwd, base_name, base_ref, spec_text, review_model or impl_model,
+                    debug, constraints=constraints,
+                    validation_report=_validation_report(checks), no_network=safe,
+                    reasoning_effort=review_reasoning,
+                    spec_decisions=list(impl_ctx.spec_decisions))
+                if fix_findings:
+                    print(f'error: the CI fix did not pass the review gate after '
+                          f'repair ({len(fix_findings)} finding(s)); it was not '
+                          f'committed or pushed. Pull request: {pr_url}',
+                          file=sys.stderr)
                     return (1, pr_url, '')
             follow_title = f'ci-fix: {", ".join(names[:2])}'
             follow_body = _pr_title_and_body(
@@ -2700,7 +2786,9 @@ async def run_diff(
     ci_exit, pr_url, pr_note = await _create_pr_and_wait_ci(
         cwd, branch, base_name, base_ref, commit_title, _commit_body, impl_ctx,
         impl_model, validation_cmd, impl_spec, review_result, max_tool_failure,
-        debug, implementor_history, impl_reasoning=impl_reasoning)
+        debug, implementor_history, impl_reasoning=impl_reasoning, safe=safe,
+        constraints=constraints, review_model=review_model,
+        review_reasoning=review_reasoning)
     if ci_exit != 0:
         await _report(cwd, base_ref, short, ticket_id, design='locked',
                       validation=validation, review=review_result,
