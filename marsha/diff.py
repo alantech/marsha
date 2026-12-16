@@ -2129,12 +2129,12 @@ def _ci_fix_request(branch: str, sha: str, combined_log: str,
 
 
 async def _ci_failure_logs(cwd: str, failed: list[dict[str, Any]]) -> str:
-    # The failing runs' failure logs, each under a per-job header (displayName +
+    # The failing runs' failure logs, each under a per-job header (displayTitle +
     # run id). The caller keeps the tail.
     parts: list[str] = []
     for run in failed:
         run_id = str(run.get('databaseId', '?'))
-        name = str(run.get('displayName', '?'))
+        name = str(run.get('displayTitle', '?'))
         rc, out, _err = await _gh('run', 'view', run_id, '--log-failed', cwd=cwd,
                                   timeout=300)
         text = out.strip()
@@ -2235,28 +2235,50 @@ async def _create_pr_and_wait_ci(
     # Poll CI: wait for all runs of the latest commit to complete; a failed run
     # becomes a bounded fix round.
     fix_rounds = 0
+    polls = 0
+    poll_failures = 0
+    last_poll_error = ''
     try:
         while True:
             rc, head_out, _err = await _git('rev-parse', 'HEAD', cwd=cwd)
             head = head_out.strip() if rc == 0 else ''
             short = head[:7] or '(unknown)'
-            rc, out, _err = await _gh(
+            polls += 1
+            rc, out, err = await _gh(
                 'run', 'list', '--branch', branch,
-                '--json', 'databaseId,displayName,headSha,status,conclusion',
+                '--json', 'databaseId,displayTitle,headSha,status,conclusion',
                 '--limit', '200', cwd=cwd)
+            # A failed poll is not "no runs yet": a broken query (for example a
+            # JSON field this gh rejects) must not surface at the stall as
+            # "nothing to wait for".
             runs: list[dict[str, Any]] = []
-            if rc == 0 and out.strip():
+            poll_ok = False
+            if rc == 0:
                 try:
-                    parsed = json.loads(out)
+                    parsed = json.loads(out) if out.strip() else []
                     if isinstance(parsed, list):
                         runs = [r for r in parsed
                                 if isinstance(r, dict) and r.get('headSha') == head]
+                        poll_ok = True
+                    else:
+                        last_poll_error = f'unexpected output: {out[:120]}'
                 except ValueError:
-                    runs = []
+                    last_poll_error = f'unparseable output: {out[:120]}'
+            else:
+                last_poll_error = (err.strip() or 'gh run list failed')[:200]
+            if not poll_ok:
+                poll_failures += 1
             if not runs:
                 if now_fn() - pushed_at >= CI_NO_RUNS_STALL_SECONDS:
-                    print(f'[diff] CI: no CI runs detected on this branch after '
-                          f'{CI_NO_RUNS_STALL_SECONDS // 60} minutes; nothing to wait for.')
+                    if poll_failures == polls:
+                        print(f'[diff] CI: could not verify the CI status: gh run '
+                              f'list failed on every one of the {polls} poll(s) '
+                              f'(last error: {last_poll_error}). Check the pull '
+                              f'request: {pr_url}')
+                    else:
+                        print(f'[diff] CI: no CI runs detected on this branch '
+                              f'after {CI_NO_RUNS_STALL_SECONDS // 60} minutes; '
+                              f'nothing to wait for.')
                     return (0, pr_url, '')
                 print(f'[diff] CI: no runs yet for {short}; '
                       f'checking again in {CI_POLL_SECONDS}s')
@@ -2274,13 +2296,13 @@ async def _create_pr_and_wait_ci(
                 print(f'[diff] CI: all runs passed for {short}.')
                 return (0, pr_url, '')
             if fix_rounds >= CI_FIX_MAX_ROUNDS:
-                failing = ', '.join(str(r.get('displayName', '?'))
+                failing = ', '.join(str(r.get('displayTitle', '?'))
                                     for r in failed)
                 print(f'[diff] CI: still failing after {CI_FIX_MAX_ROUNDS} fix round(s) '
                       f'({failing}). Pull request: {pr_url}')
                 return (1, pr_url, '')
             fix_rounds += 1
-            names = [str(r.get('displayName', '?')) for r in failed]
+            names = [str(r.get('displayTitle', '?')) for r in failed]
             print(f'[diff] CI: failing run(s) for {short}: {", ".join(names)}; '
                   f'fix round {fix_rounds}/{CI_FIX_MAX_ROUNDS}')
             request = _ci_fix_request(

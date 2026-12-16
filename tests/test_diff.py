@@ -3145,13 +3145,18 @@ def test_run_diff_auto_pr_happy_path(tmp_path: Any, capsys: Any) -> None:
 
     async def fake_gh(*args: Any, **kwargs: Any) -> Any:
         assert args[:2] == ('run', 'list')
+        # The field list must stay valid for `gh run list` (a real field-name
+        # slip made every poll error in the field; `displayName` is a
+        # `gh run view` field only).
+        assert args[args.index('--json') + 1] == \
+            'databaseId,displayTitle,headSha,status,conclusion'
         run_list_calls['n'] += 1
         head = _git_out(p, 'rev-parse', 'HEAD')
         if run_list_calls['n'] == 1:
-            runs = [{'databaseId': 1, 'displayName': 'Lint', 'headSha': head,
+            runs = [{'databaseId': 1, 'displayTitle': 'Lint', 'headSha': head,
                      'status': 'in_progress', 'conclusion': None}]
         else:
-            runs = [{'databaseId': 2, 'displayName': 'Lint', 'headSha': head,
+            runs = [{'databaseId': 2, 'displayTitle': 'Lint', 'headSha': head,
                      'status': 'completed', 'conclusion': 'success'}]
         return (0, json.dumps(runs), '')
 
@@ -3215,7 +3220,7 @@ def test_run_diff_push_rejected_retries_with_suffixed_branch(
     async def fake_gh(*args: Any, **kwargs: Any) -> Any:
         assert args[:2] == ('run', 'list')
         head = _git_out(p, 'rev-parse', 'HEAD')
-        runs = [{'databaseId': 1, 'displayName': 'Lint', 'headSha': head,
+        runs = [{'databaseId': 1, 'displayTitle': 'Lint', 'headSha': head,
                  'status': 'completed', 'conclusion': 'success'}]
         return (0, json.dumps(runs), '')
 
@@ -3269,16 +3274,16 @@ def test_run_diff_ci_failure_triggers_fix_round(tmp_path: Any, capsys: Any) -> N
             head = _git_out(p, 'rev-parse', 'HEAD')
             if run_list_calls['n'] == 1:
                 runs = [
-                    {'databaseId': 11, 'displayName': 'Lint', 'headSha': head,
+                    {'databaseId': 11, 'displayTitle': 'Lint', 'headSha': head,
                      'status': 'completed', 'conclusion': 'failure'},
-                    {'databaseId': 12, 'displayName': 'Unit', 'headSha': head,
+                    {'databaseId': 12, 'displayTitle': 'Unit', 'headSha': head,
                      'status': 'completed', 'conclusion': 'success'},
                 ]
             else:
                 runs = [
-                    {'databaseId': 21, 'displayName': 'Lint', 'headSha': head,
+                    {'databaseId': 21, 'displayTitle': 'Lint', 'headSha': head,
                      'status': 'completed', 'conclusion': 'success'},
-                    {'databaseId': 22, 'displayName': 'Unit', 'headSha': head,
+                    {'databaseId': 22, 'displayTitle': 'Unit', 'headSha': head,
                      'status': 'completed', 'conclusion': 'skipped'},
                 ]
             return (0, json.dumps(runs), '')
@@ -3342,7 +3347,7 @@ def test_run_diff_ci_fix_rounds_capped(tmp_path: Any, capsys: Any) -> None:
     async def fake_gh(*args: Any, **kwargs: Any) -> Any:
         if args[:2] == ('run', 'list'):
             head = _git_out(p, 'rev-parse', 'HEAD')
-            runs = [{'databaseId': 31, 'displayName': 'Lint', 'headSha': head,
+            runs = [{'databaseId': 31, 'displayTitle': 'Lint', 'headSha': head,
                      'status': 'completed', 'conclusion': 'failure'}]
             return (0, json.dumps(runs), '')
         if args[:2] == ('run', 'view'):
@@ -3468,6 +3473,59 @@ def test_ci_polling_no_runs_stalls_to_success(tmp_path: Any, capsys: Any) -> Non
     assert note == ''  # no degrade: the PR was created
     out = capsys.readouterr().out
     assert 'no CI runs detected on this branch' in out
+    assert sleeps == [diff.CI_POLL_SECONDS]  # one wait before the stall gave up
+
+
+def test_ci_polling_query_failure_reports_unverified(
+        tmp_path: Any, capsys: Any) -> None:
+    # Every `gh run list` poll errors (as a rejected JSON field does with a
+    # real gh): the stall must not claim "nothing to wait for". It reports
+    # that the CI status could not be verified and the run stays green — the
+    # branch was pushed and the PR was created.
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/46'
+    clock = {'n': 0}
+
+    def now() -> float:
+        # The first two reads (pushed_at, first stall check) are at t=0; the
+        # second stall check has advanced past the stall window.
+        clock['n'] += 1
+        return 0.0 if clock['n'] <= 2 else 700.0
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        assert args[:2] == ('run', 'list')
+        return (1, '', 'Unknown JSON field: "displayName"\n')
+
+    sleeps: list[float] = []
+
+    async def fast_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    real_spawn = asyncio.create_subprocess_exec
+
+    with patch.object(diff, '_git', new=_ci_push_git([])), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))):
+        code, pr_url, note = asyncio.run(
+            diff._create_pr_and_wait_ci(
+                p, 'marsha/spec', 'main', 'HEAD', 'Implement X', 'body text',
+                tools.ToolContext(phase='implement'), 'test-model', 'pytest -q',
+                'spec', 'clean', 10, False, [],
+                sleep_fn=fast_sleep, now_fn=now))
+
+    assert code == 0
+    assert pr_url == url
+    assert note == ''  # no degrade: the PR was created
+    out = capsys.readouterr().out
+    assert 'could not verify the CI status' in out
+    assert 'gh run list failed on every one of the 2 poll(s)' in out
+    assert 'Unknown JSON field' in out  # the underlying gh error is surfaced
+    assert f'Check the pull request: {url}' in out
+    assert 'nothing to wait for' not in out
     assert sleeps == [diff.CI_POLL_SECONDS]  # one wait before the stall gave up
 
 
