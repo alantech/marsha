@@ -102,6 +102,30 @@ def test_parse_spec_decision_payload_rejects_empty_decision_value() -> None:
     assert spec_decision.parse_spec_decision_payload('DECISION:\nRATIONALE: x') is None
 
 
+def test_parse_spec_decision_payload_requires_rationale_and_constraints() -> None:
+    # The stage contract requires all three labeled lines: a bare DECISION (or a
+    # DECISION with only its RATIONALE) is under-specified, not a binding
+    # interpretation, so the corrective bounce runs instead of the record.
+    assert spec_decision.parse_spec_decision_payload(
+        'DECISION: use option A') is None
+    assert spec_decision.parse_spec_decision_payload(
+        'DECISION: use option A\nRATIONALE: simplest path') is None
+
+
+def test_parse_spec_decision_payload_rejects_empty_rationale_or_constraints() -> None:
+    assert spec_decision.parse_spec_decision_payload(
+        'DECISION: x\nRATIONALE:\nCONSTRAINTS: none') is None
+    assert spec_decision.parse_spec_decision_payload(
+        'DECISION: x\nRATIONALE: r\nCONSTRAINTS:') is None
+
+
+def test_parse_spec_decision_payload_contradiction_alone_is_not_a_decision() -> None:
+    # A CONTRADICTION callout without the decision lines is not a decision the run
+    # can hold to; it bounces like any other malformed submission.
+    assert spec_decision.parse_spec_decision_payload(
+        'CONTRADICTION: section 2 vs section 7') is None
+
+
 # --- format_spec_decisions ------------------------------------------------------
 
 

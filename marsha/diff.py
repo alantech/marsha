@@ -2171,6 +2171,7 @@ async def _create_pr_and_wait_ci(
         impl_reasoning: str | None = None,
         safe: bool = False, constraints: str = '',
         review_model: str | None = None, review_reasoning: str | None = None,
+        baseline_checks: list[ValidationCheck] | None = None,
         *,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         now_fn: Callable[[], float] = time.monotonic,
@@ -2189,7 +2190,10 @@ async def _create_pr_and_wait_ci(
     # committed locally. The result is (exit, pr_url, note): note is the degrade
     # reason, or '' otherwise. exit is non-zero when a failed run could not be
     # fixed within the round budget, or when the CI status could not be
-    # verified at all (every poll errored).
+    # verified at all (every poll errored). The fix validation keeps the
+    # clean-base exemptions of the review loop (baseline_checks): an extra
+    # check that already failed on the clean base stays advisory, so a
+    # pre-existing failure does not block a fix the CI run did not cause.
     rc, out, _err = await _git('remote', cwd=cwd)
     remotes = {line.strip() for line in out.splitlines() if line.strip()}
     if rc != 0 or 'origin' not in remotes:
@@ -2347,15 +2351,17 @@ async def _create_pr_and_wait_ci(
                       f'Pull request: {pr_url}', file=sys.stderr)
                 return (1, pr_url, '')
             # Mirror the review loop's validation step: the project's validation
-            # command must pass before the fix commit is made. Failures get bounded
-            # implementor repair passes; the review repair below re-runs this same
-            # step, so it lives in a local.
+            # command must pass before the fix commit is made, with the review
+            # loop's clean-base exemptions (a pre-existing failure stays
+            # advisory). Failures get bounded implementor repair passes; the
+            # review repair below re-runs this same step, so it lives in a local.
 
             async def validated_checks() -> list[ValidationCheck] | None:
                 passes = 0
                 while True:
                     cs = await _run_validation_cycle(
-                        cwd, validation_cmd, debug, False, True)
+                        cwd, validation_cmd, debug, False, True,
+                        baseline_checks=baseline_checks)
                     failures = _validation_findings(cs)
                     _sync_validation_todos(impl_ctx, failures)
                     if not failures:
@@ -2455,6 +2461,19 @@ async def _create_pr_and_wait_ci(
                       f'Pull request: {pr_url}', file=sys.stderr)
                 return (1, pr_url, '')
             print(f'[diff] Pushed the CI fix commit to `{branch}`.')
+            # The fix commit is a new HEAD with no runs yet: restart the no-runs
+            # clock. A fix round that outlasted the stall window (a long fix, a
+            # slow validation repair) would otherwise make the next empty poll
+            # read as "no CI configured on this branch" and end the run before
+            # the fix commit's CI ever ran.
+            pushed_at = now_fn()
+    except ReviewGateFailed as e:
+        # The CI-fix gate calls can raise (a reviewer pass that cannot complete):
+        # fail the round through the normal error report, never as a traceback.
+        print(f'error: the CI fix review gate could not complete: {e}; the fix '
+              f'was not committed or pushed. Pull request: {pr_url}',
+              file=sys.stderr)
+        return (1, pr_url, '')
     except KeyboardInterrupt:
         print(f'[diff] CI: interrupted before all runs for the latest commit '
               f'were green; the pull request is at {pr_url}.', file=sys.stderr)
@@ -2788,7 +2807,7 @@ async def run_diff(
         impl_model, validation_cmd, impl_spec, review_result, max_tool_failure,
         debug, implementor_history, impl_reasoning=impl_reasoning, safe=safe,
         constraints=constraints, review_model=review_model,
-        review_reasoning=review_reasoning)
+        review_reasoning=review_reasoning, baseline_checks=baseline_checks)
     if ci_exit != 0:
         await _report(cwd, base_ref, short, ticket_id, design='locked',
                       validation=validation, review=review_result,

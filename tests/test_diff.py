@@ -124,7 +124,9 @@ def _mock_repo_context_and_validation() -> Any:
     from marsha.diff_validation import ValidationCheck, ValidationMetaResult
 
     async def validation(cwd: str, command: str, debug: bool,
-                         safe: bool, allowed: bool) -> list[ValidationCheck]:
+                         safe: bool, allowed: bool,
+                         baseline_checks: list[ValidationCheck] | None = None
+                         ) -> list[ValidationCheck]:
         if safe and not allowed:
             return [ValidationCheck(command, 'skipped', 'declined')]
         return [ValidationCheck(command, 'passed', 'ok')]
@@ -3678,6 +3680,158 @@ def test_ci_polling_query_failure_reports_unverified(
     assert f'Check the pull request: {url}' in out
     assert 'nothing to wait for' not in out
     assert sleeps == [diff.CI_POLL_SECONDS]  # one wait before the stall gave up
+
+
+def test_ci_polling_fix_commit_waits_for_its_own_ci(
+        tmp_path: Any, capsys: Any) -> None:
+    # The no-runs stall clock is per-HEAD: a fix round that outlasts the stall
+    # window (a slow fix) must not make the fix commit's first empty poll read
+    # as "no CI configured" and end the run before the fix commit's CI ran.
+    from marsha.diff_validation import ValidationCheck
+
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/49'
+    push_calls: list[tuple[str, ...]] = []
+    run_list_calls = {'n': 0}
+    clock = {'n': 0}
+
+    def now() -> float:
+        # Call 1 stamps the initial push at t=0; call 2 is the fix-push reset
+        # and every later read is at t=700 (the fix round outlasted the 600s
+        # window, so only a reset clock keeps the wait from stalling).
+        clock['n'] += 1
+        return 0.0 if clock['n'] == 1 else 700.0
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        if args[:2] == ('run', 'list'):
+            run_list_calls['n'] += 1
+            head = _git_out(p, 'rev-parse', 'HEAD')
+            if run_list_calls['n'] == 1:
+                runs = [{'databaseId': 81, 'displayTitle': 'Lint',
+                         'headSha': head, 'status': 'completed',
+                         'conclusion': 'failure'}]
+            elif run_list_calls['n'] == 2:
+                runs = []  # the fix commit has no runs yet
+            else:
+                runs = [{'databaseId': 82, 'displayTitle': 'Lint',
+                         'headSha': head, 'status': 'completed',
+                         'conclusion': 'success'}]
+            return (0, json.dumps(runs), '')
+        if args[:2] == ('run', 'view'):
+            return (0, 'FAIL lint\n', '')
+        raise AssertionError(f'unexpected gh call: {args}')
+
+    async def implementor(ctx: tools.ToolContext, request: str, *a: Any,
+                          **k: Any) -> str:
+        with open(os.path.join(p, 'impl.txt'), 'w') as f:
+            f.write('x\n')
+        return 'done'
+
+    baseline = [ValidationCheck('pre-existing', 'failed',
+                                'already failing on the clean base')]
+    validation = AsyncMock(return_value=[
+        ValidationCheck('pytest -q', 'passed', 'ok')])
+    sleeps: list[float] = []
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def fast_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    with patch.object(diff, '_git', new=_ci_push_git(push_calls)), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(diff, '_run_implementor', new=implementor), \
+         patch.object(diff, '_run_validation_cycle', new=validation), \
+         patch.object(diff, '_review_gate', new=_clean_review), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))):
+        code, pr_url, note = asyncio.run(
+            diff._create_pr_and_wait_ci(
+                p, 'marsha/spec', 'main', 'HEAD', 'Implement X', 'body text',
+                tools.ToolContext(phase='implement'), 'test-model', 'pytest -q',
+                'spec', 'clean', 10, False, [],
+                baseline_checks=baseline,
+                sleep_fn=fast_sleep, now_fn=now))
+
+    assert code == 0 and pr_url == url and note == ''
+    # The fix commit's CI was waited for: poll 1 (initial failure), poll 2
+    # (fix HEAD, no runs yet — the reset clock keeps this a wait, not a
+    # "no CI configured" stall), poll 3 (fix HEAD green).
+    assert run_list_calls['n'] == 3
+    assert sleeps == [diff.CI_POLL_SECONDS]
+    assert _git_out(p, 'log', '-1', '--pretty=%s').startswith('ci-fix: Lint')
+    # The fix validation keeps the review loop's clean-base exemptions.
+    assert validation.await_args_list[0].kwargs['baseline_checks'] is baseline
+
+
+def test_ci_fix_review_gate_failure_fails_round_reported(
+        tmp_path: Any, capsys: Any) -> None:
+    # A CI-fix review pass that cannot complete (ReviewGateFailed) fails the
+    # round through the normal error report — no uncaught traceback, no fix
+    # commit, no second push.
+    from marsha.diff_validation import ValidationCheck
+
+    p = str(tmp_path)
+    _git_repo(p, {'spec.mrsh': _mrsh_spec()})
+    url = 'https://github.com/example/repo/pull/50'
+    push_calls: list[tuple[str, ...]] = []
+    gate_calls = {'n': 0}
+
+    async def failing_gate(*a: Any, **k: Any) -> list[Any]:
+        gate_calls['n'] += 1
+        raise diff.ReviewGateFailed('the reviewer pass could not complete')
+
+    async def fake_gh(*args: Any, **kwargs: Any) -> Any:
+        if args[:2] == ('run', 'list'):
+            head = _git_out(p, 'rev-parse', 'HEAD')
+            runs = [{'databaseId': 91, 'displayTitle': 'Lint', 'headSha': head,
+                     'status': 'completed', 'conclusion': 'failure'}]
+            return (0, json.dumps(runs), '')
+        if args[:2] == ('run', 'view'):
+            return (0, 'FAIL lint\n', '')
+        raise AssertionError(f'unexpected gh call: {args}')
+
+    async def implementor(ctx: tools.ToolContext, request: str, *a: Any,
+                          **k: Any) -> str:
+        with open(os.path.join(p, 'impl.txt'), 'w') as f:
+            f.write('x\n')
+        return 'done'
+
+    sleeps: list[float] = []
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def fast_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    with patch.object(diff, '_git', new=_ci_push_git(push_calls)), \
+         patch.object(diff, '_gh', new=fake_gh), \
+         patch.object(diff, '_run_implementor', new=implementor), \
+         patch.object(diff, '_run_validation_cycle',
+                      new=AsyncMock(return_value=[
+                          ValidationCheck('pytest -q', 'passed', 'ok')])), \
+         patch.object(diff, '_review_gate', new=failing_gate), \
+         patch.object(asyncio, 'create_subprocess_exec',
+                      new=_ci_spawn(real_spawn, types.SimpleNamespace(returncode=0))), \
+         patch.object(diff, 'run_subprocess',
+                      new=AsyncMock(return_value=(url + '\n', ''))):
+        code, pr_url, note = asyncio.run(
+            diff._create_pr_and_wait_ci(
+                p, 'marsha/spec', 'main', 'HEAD', 'Implement X', 'body text',
+                tools.ToolContext(phase='implement'), 'test-model', 'pytest -q',
+                'spec', 'clean', 10, False, [],
+                sleep_fn=fast_sleep, now_fn=lambda: 0.0))
+
+    assert code == 1
+    assert pr_url == url
+    assert gate_calls['n'] == 1  # the fix gate raised; nothing after it ran
+    # No fix commit (the initial commit only) and no second push.
+    assert len(_git_out(p, 'log', '--oneline').splitlines()) == 1
+    assert push_calls == [('push', '-u', 'origin', 'marsha/spec')]
+    err = capsys.readouterr().err
+    assert 'the CI fix review gate could not complete' in err
+    assert 'the reviewer pass could not complete' in err
 
 
 def test_run_diff_no_pr_makes_no_push_or_gh_calls(tmp_path: Any, capsys: Any) -> None:

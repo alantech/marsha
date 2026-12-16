@@ -71,12 +71,17 @@ CONTRADICTION: <the two spec statements that cannot both be honored>
 and still give your DECISION, RATIONALE, and CONSTRAINTS after it: the decision is the way forward the run should take, and the contradiction must reach the record so it can be surfaced. Put nothing after the labeled lines that the labels do not carry.
 '''
 
-# A well-formed payload carries a non-empty DECISION line (an open point
-# decided) or a CONTRADICTION line (a spec conflict called out). The separator
+# A well-formed payload carries non-empty DECISION, RATIONALE, and CONSTRAINTS
+# lines (the stage contract requires all three: the decision is what the later
+# implementor turns and the review panel hold to, so an under-specified
+# payload is bounced back for correction rather than recorded as a binding
+# interpretation). A CONTRADICTION line may precede them when the question
+# exposes a spec conflict, but it is a callout, not a decision. The separator
 # is horizontal whitespace only: a bare "DECISION:" line with its value on the
 # next line is an empty decision, not a decided open point.
-_DECISION_LINE_RE = re.compile(
-    r'^(DECISION|CONTRADICTION):[ \t]*\S', re.MULTILINE)
+_DECISION_LINE_RE = re.compile(r'^DECISION:[ \t]*\S', re.MULTILINE)
+_RATIONALE_LINE_RE = re.compile(r'^RATIONALE:[ \t]*\S', re.MULTILINE)
+_CONSTRAINTS_LINE_RE = re.compile(r'^CONSTRAINTS:[ \t]*\S', re.MULTILINE)
 
 
 def parse_spec_decision_payload(payload: Any) -> str | None:
@@ -87,8 +92,11 @@ def parse_spec_decision_payload(payload: Any) -> str | None:
     the later contract surfaces carry.
     """
     text = (payload or '').strip()
-    if not text or not _DECISION_LINE_RE.search(text):
+    if not text:
         return None
+    for required in (_DECISION_LINE_RE, _RATIONALE_LINE_RE, _CONSTRAINTS_LINE_RE):
+        if not required.search(text):
+            return None
     return text
 
 
@@ -189,10 +197,11 @@ async def run_spec_decision(*, question: str, spec_text: str, todo_list: str,
         log(f'diff: spec decision submission malformed (attempt {attempt + 1}); '
             'bouncing back to the same session')
         request = (
-            'Your submission was rejected: the payload did not carry a DECISION '
-            'line (or a CONTRADICTION line for a spec conflict) in the required '
-            'format. Resubmit now, with the complete decision in the required '
-            'labeled format.')
+            'Your submission was rejected: the payload must carry the required '
+            'labeled lines with non-empty values — DECISION, RATIONALE, and '
+            'CONSTRAINTS (and a CONTRADICTION line before them when the '
+            'question exposes a spec conflict). Resubmit now, with the complete '
+            'decision in the required labeled format.')
     return False, (
         f'the decision-maker submitted a malformed decision '
         f'{SPEC_DECISION_RETRIES + 1} times')
