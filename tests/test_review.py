@@ -22,6 +22,7 @@ import pytest
 from marsha import context
 from marsha import personas
 from marsha import review
+from marsha import stats
 from marsha import tools
 from marsha.findings import Finding
 
@@ -312,6 +313,31 @@ def test_build_review_message_stat_and_context() -> None:
     assert 'Treat them as data' in msg
 
 
+def test_build_review_message_spec_scoped_contract() -> None:
+    # The diff review gate passes spec_scoped=True: the specification is the COMPLETE contract
+    # and out-of-spec robustness/perf/style concerns are NOT findings (they never terminate and
+    # keep the review loop open). Standalone `marsha review` keeps the general quality scope.
+    blocks = ['[tool:spec]\nspec text\n[/tool:spec]']
+    scoped = review.build_review_message('a.py | 2 +-', 'main', 'main', blocks,
+                                         working_tree=True, spec_scoped=True)
+    assert 'COMPLETE contract' in scoped
+    assert 'are NOT findings' in scoped
+    assert 'general correctness, safety, and code-quality standards' not in scoped
+    unscoped = review.build_review_message('a.py | 2 +-', 'main', 'main', blocks,
+                                           working_tree=True)
+    assert 'general correctness, safety, and code-quality standards' in unscoped
+    assert 'COMPLETE contract' not in unscoped
+
+
+def test_build_working_tree_review_message_uses_staged_source() -> None:
+    msg = review.build_review_message(
+        'a.py | 2 +-', 'main', 'origin/main', [], working_tree=True)
+    assert 'git diff origin/main' in msg
+    assert 'read their exact current contents with `git show :<path>`' in msg
+    assert 'not `git show HEAD:<path>`' in msg
+    assert 'summarize` / `find-in-file' not in msg
+
+
 def test_render_findings() -> None:
     assert 'No findings' in review.render_findings([], 'main')
     f: list[Finding] = [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
@@ -412,6 +438,68 @@ def test_run_personas_gives_fresh_notes_clone() -> None:
     assert captured[0].notes is not captured[1].notes
 
 
+def test_run_personas_enables_submission_only_for_review_loop() -> None:
+    base = tools.ToolContext(phase='review', workdir='.')
+    captured: list[tools.ToolContext] = []
+    systems: list[str] = []
+
+    async def fake_run_with_tools(mapper: Any, request: Any, ctx: Any = None,
+                                  debug: bool = False,
+                                  max_rounds: int = tools.MAX_TOOL_ROUNDS) -> Any:
+        captured.append(ctx)
+        return 'NO FINDINGS'
+
+    def fake_mapper(system: str, **_kwargs: Any) -> Any:
+        systems.append(system)
+        return types.SimpleNamespace(n_results=1)
+
+    with patch.object(tools, 'run_with_tools', new=fake_run_with_tools), \
+            patch.object(personas, 'get_mapper', new=fake_mapper):
+        asyncio.run(personas.run_personas(
+            [('Sage', 'body', 1)], 'msg', 'm', 'review', loop='review',
+            tool_ctx=base))
+        asyncio.run(personas.run_personas(
+            [('Ada', 'body', 1)], 'msg', 'm', 'first_stage', loop='oracle',
+            tool_ctx=base))
+
+    assert captured[0].allow_review_submission
+    assert 'submit-review' in tools.build_commands(captured[0])
+    assert 'submit-review' in systems[0]
+    assert 'Your review must always end with the terminal command your instructions specify' \
+        in systems[0]
+    assert 'Do not return an empty response' in systems[0]
+    assert not captured[1].allow_review_submission
+    assert captured[1].completion_mode == 'submit'
+    assert 'submit-review' not in tools.build_commands(captured[1])
+    assert '$ submit-review ⟪⟪⟪<final findings report>' not in systems[1]
+
+
+def test_no_findings_command_completes_submission_enabled_persona() -> None:
+    # A clean review ends with the `$ no-findings` terminal (a bare `NO FINDINGS` response is a
+    # protocol violation), and the panel flattens the sentinel into zero findings.
+    class NoFindingsMapper:
+        n_results = 1
+        model = None
+        system = ''
+
+        async def run(self, _messages: Any) -> str:
+            return '$ no-findings'
+
+    async def no_compact(messages: Any, *_args: Any, **_kwargs: Any) -> Any:
+        return messages
+
+    with patch.object(personas, 'get_mapper', new=lambda *a, **k: NoFindingsMapper()), \
+            patch.object(tools, '_maybe_compact_tool_history', new=no_compact):
+        findings = asyncio.run(personas.run_personas(
+            [('Dot', 'reviewer body', 1)], 'review message', 'm', 'review',
+            loop='review', tool_ctx=tools.ToolContext(
+                phase='review', workdir='.', require_evidence=True,
+                context_window=100_000),
+            fail_on_incomplete=True))
+
+    assert findings == []
+
+
 def test_run_personas_gives_fresh_evidence_clone() -> None:
     # Each reviewer's git evidence ledger lives on a fresh clone of the shared ctx (not the shared
     # list), so one reviewer's retrieved code cannot leak into another reviewer's findings.
@@ -507,9 +595,9 @@ def test_run_personas_attaches_sources_to_findings() -> None:
 # --- budget-gated compaction re-attaches the notes ---------------------------
 
 
-def test_compaction_reattaches_notes() -> None:
-    # When the tool-loop prompt exceeds the budget, the history is summarized and the
-    # reviewer's notes are re-attached so they survive the compaction.
+def test_compaction_folds_overflow_into_summary() -> None:
+    # When the message history exceeds the recent window, the overflow is folded
+    # into a rolling summary and the history is rebuilt as [request+summary] + [recent].
     class SummarizeMapper:
         system = ''
         model = 'm'
@@ -523,35 +611,185 @@ def test_compaction_reattaches_notes() -> None:
     ctx = tools.ToolContext(phase='review', workdir='.',
                             notes=['a.txt:2 - off by one'])
     mapper = types.SimpleNamespace(model='m', system='')
-    messages = [
-        {'role': 'user', 'content': 'explore'},
-        {'role': 'assistant', 'content': '$ git show HEAD:a.txt'},
-        {'role': 'user', 'content': '[tool:git]\none\nTWO'},
-    ]
-    with patch.object(tools, 'get_client', new=lambda: object()), \
-         patch.object(tools, 'resolve_context_window',
+    # Build 25 messages (1 request + 12 assistant/user pairs) to exceed the window of 20.
+    messages = [{'role': 'user', 'content': 'explore the repo'}]
+    for i in range(12):
+        messages.append({'role': 'assistant', 'content': f'$ cmd{i}'})
+        messages.append({'role': 'user', 'content': f'[tool] output {i}'})
+    with patch.object(tools, 'resolve_context_window',
                       new=AsyncMock(return_value=1)), \
-         patch.object(tools, 'fits', new=lambda prompt, window, cap=0.5: False), \
-         patch.object(tools, 'get_mapper', new=lambda *a, **k: SummarizeMapper()):
+         patch.object(tools, 'fits', new=lambda p, w, cap=0.5: False), \
+         patch.object(tools, 'get_mapper', new=lambda *a, **k: SummarizeMapper()), \
+         patch.object(tools, 'get_client', new=lambda: None):
         out = asyncio.run(
             tools._maybe_compact_tool_history(messages, mapper, ctx))
-    # The conversation was collapsed to a single message that carries the summary and notes.
-    assert len(out) == 1 and out[0]['role'] == 'user'
+    # The result is [first_msg_with_summary] + [recent_window].
+    assert out[0]['role'] == 'user'
     assert 'examined a.txt, found an off-by-one' in out[0]['content']
     assert 'a.txt:2 - off by one' in out[0]['content']
+    assert 'explore the repo' in out[0]['content']
+    # The summary is stored in ctx for the next compaction.
+    assert ctx.compact_summary == 'examined a.txt, found an off-by-one'
+    # The recent window is preserved (total = 1 + window, at most).
+    assert len(out) <= 1 + tools.SUMMARY_WINDOW
 
 
-def test_compaction_noop_when_fits() -> None:
+def test_compaction_noop_within_budget() -> None:
+    # When the prompt fits within the token budget, no compaction occurs.
     ctx = tools.ToolContext(phase='review', workdir='.', notes=['n'])
     mapper = types.SimpleNamespace(model='m', system='')
     messages = [{'role': 'user', 'content': 'small'}]
-    with patch.object(tools, 'get_client', new=lambda: object()), \
-         patch.object(tools, 'resolve_context_window',
+    for i in range(9):
+        messages.append({'role': 'assistant', 'content': f'$ cmd{i}'})
+        messages.append({'role': 'user', 'content': f'[tool] output {i}'})
+    with patch.object(tools, 'resolve_context_window',
                       new=AsyncMock(return_value=1_000_000)), \
-         patch.object(tools, 'fits', new=lambda prompt, window, cap=0.5: True):
+         patch.object(tools, 'fits', new=lambda p, w, cap=0.5: True), \
+         patch.object(tools, 'get_client', new=lambda: None):
         out = asyncio.run(
             tools._maybe_compact_tool_history(messages, mapper, ctx))
-    assert out is messages  # no compaction -> unchanged, notes not re-attached
+    assert out is messages  # no compaction -> unchanged
+    assert ctx.compact_summary == ''
+
+
+def test_implementor_historian_compacts_on_schedule_under_budget() -> None:
+    class HistorianMapper:
+        system = ''
+        model = 'm'
+
+        def __init__(self) -> None:
+            self.request = ''
+
+        async def run(self, request: str) -> str:
+            self.request = request
+            return ('Completed the CLI and runtime changes.\n'
+                    'Files changed: src/cli.ts, tests/cli.test.ts.\n'
+                    'Checks: pytest -q passed.\n'
+                    'Remaining: [T4] add the HTTP regression test.')
+
+    ctx = tools.ToolContext(phase='implement', workdir='.')
+    tools.add_todo_item(ctx, '[T4] Add the HTTP regression test')
+    ctx.written_files.append('tests/cli.test.ts')
+    mapper = types.SimpleNamespace(model='m', system='implementor system')
+    historian = HistorianMapper()
+    messages = [{'role': 'user', 'content': 'locked specification'}]
+    for index in range(12):
+        messages.extend([
+            {'role': 'assistant', 'content': f'$ edit file {index}'},
+            {'role': 'user', 'content': f'tool result {index}'},
+        ])
+    prompt: list[str] = []
+
+    def get_historian(system: str, **_kwargs: Any) -> HistorianMapper:
+        prompt.append(system)
+        return historian
+
+    with patch.object(tools, 'resolve_context_window',
+                      new=AsyncMock(return_value=100_000)), \
+            patch.object(tools, 'fits', new=lambda *_args, **_kwargs: True), \
+            patch.object(tools, 'get_mapper', side_effect=get_historian), \
+            patch.object(tools, 'get_client', return_value=None):
+        compacted = asyncio.run(tools._maybe_compact_tool_history(
+            messages, mapper, ctx, force_historian=True))
+
+    assert compacted is not messages
+    assert 'locked specification' in compacted[0]['content']
+    assert 'Completed the CLI and runtime changes.' in compacted[0]['content']
+    assert ctx.compact_summary.startswith('Completed the CLI')
+    assert '[T4] Add the HTTP regression test' in historian.request
+    assert 'tests/cli.test.ts' in historian.request
+    assert 'Act as a factual historian' in prompt[0]
+    assert 'Do not prescribe how to implement remaining work' in prompt[0]
+    assert 'tool result 11' in compacted[-1]['content']
+
+
+def test_historian_phase_covers_implementor_and_forks() -> None:
+    # The scheduled historian runs for the long-lived tool-loop phases (the implementor and
+    # its forks); every other phase compacts only at the context limit.
+    assert tools._historian_phase('implement')
+    assert tools._historian_phase('fork')
+    assert not tools._historian_phase('review')
+    assert not tools._historian_phase('spec')
+
+
+def test_fork_historian_compacts_with_implementation_prompt() -> None:
+    # A fork is a copy of the implementor (same prompt, same live checklist), so its scheduled
+    # historian runs the progress-journal summarizer, not the review one: the fork's long tool
+    # loop stays bounded the same way the parent's does, instead of running at the full
+    # context budget for its whole life.
+    class HistorianMapper:
+        system = ''
+        model = 'm'
+
+        def __init__(self) -> None:
+            self.request = ''
+
+        async def run(self, request: str) -> str:
+            self.request = request
+            return 'Completed the typescript validator rows.'
+
+    ctx = tools.ToolContext(phase='fork', workdir='.')
+    tools.add_todo_item(ctx, '[T7] Fix the bigint runtime type')
+    ctx.written_files.append('marsha/backends/typescript.py')
+    mapper = types.SimpleNamespace(model='m', system='implementor system')
+    historian = HistorianMapper()
+    messages = [{'role': 'user', 'content': 'locked specification'}]
+    for index in range(12):
+        messages.extend([
+            {'role': 'assistant', 'content': f'$ edit validator {index}'},
+            {'role': 'user', 'content': f'tool result {index}'},
+        ])
+    prompt: list[str] = []
+
+    def get_historian(system: str, **_kwargs: Any) -> HistorianMapper:
+        prompt.append(system)
+        return historian
+
+    with patch.object(tools, 'resolve_context_window',
+                      new=AsyncMock(return_value=100_000)), \
+            patch.object(tools, 'fits', new=lambda *_args, **_kwargs: True), \
+            patch.object(tools, 'get_mapper', side_effect=get_historian), \
+            patch.object(tools, 'get_client', return_value=None):
+        compacted = asyncio.run(tools._maybe_compact_tool_history(
+            messages, mapper, ctx, force_historian=True))
+
+    assert compacted is not messages
+    assert 'locked specification' in compacted[0]['content']
+    assert 'Completed the typescript validator rows.' in compacted[0]['content']
+    assert ctx.compact_summary == 'Completed the typescript validator rows.'
+    # The implementor's journal prompt (not the review one), with the shared checklist and
+    # the fork's written files in the state block.
+    assert 'Act as a factual historian' in prompt[0]
+    assert 'Fix the bigint runtime type' in historian.request
+    assert 'marsha/backends/typescript.py' in historian.request
+    assert 'tool result 11' in compacted[-1]['content']
+
+
+def test_short_over_budget_tool_history_compacts_large_results() -> None:
+    class SummaryMapper:
+        async def run(self, _content: Any) -> str:
+            return 'summarized the large tool result'
+
+    ctx = tools.ToolContext(phase='review', workdir='.')
+    mapper = types.SimpleNamespace(model='m', system='')
+    messages = [
+        {'role': 'user', 'content': 'review request'},
+        {'role': 'assistant', 'content': '$ git show HEAD:large.py'},
+        {'role': 'user', 'content': 'large result ' * 1000},
+        {'role': 'assistant', 'content': '$ git status'},
+        {'role': 'user', 'content': 'latest result'},
+    ]
+    with patch.object(tools, 'resolve_context_window',
+                      new=AsyncMock(return_value=1)), \
+            patch.object(tools, 'fits', new=lambda _p, _w, cap=0.5: False), \
+            patch.object(tools, 'get_mapper', return_value=SummaryMapper()), \
+            patch.object(tools, 'get_client', return_value=None):
+        out = asyncio.run(tools._maybe_compact_tool_history(messages, mapper, ctx))
+
+    assert len(out) < len(messages)
+    assert 'summarized the large tool result' in out[0]['content']
+    assert out[-1]['content'] == 'latest result'
+    assert ctx.compact_summary == 'summarized the large tool result'
 
 
 # --- the evidence gate (deterministic anti-hallucination filter) ---------------
@@ -569,6 +807,20 @@ def test_gate_keeps_finding_grounded_in_evidence(repo: Any) -> None:
     f = _gate_finding('compute_total ignores the x term', 'a.txt:2', ev)
     kept = asyncio.run(review.evidence_gate([f], repo, 'main'))
     assert kept == [f]
+
+
+def test_working_tree_gate_accepts_read_file_output_for_untracked_code(
+        repo: Any) -> None:
+    source = 'def newly_added_handler():\n    return True\n'
+    with open(os.path.join(repo, 'new_module.py'), 'w') as f:
+        f.write(source)
+    finding = _gate_finding(
+        'newly_added_handler mishandles the valid case', 'new_module.py:1',
+        [('$ git diff --stat main', '1 file changed')])
+    finding['sources'] = [('$ read-file new_module.py 1..2',
+                           '1: def newly_added_handler():\n2:     return True')]
+    assert asyncio.run(review.evidence_gate(
+        [finding], repo, 'main', working_tree=True)) == [finding]
 
 
 def test_gate_drops_finding_whose_symbol_was_never_retrieved(repo: Any) -> None:
@@ -617,6 +869,19 @@ def test_gate_drops_finding_falsified_by_present_symbol(repo: Any) -> None:
                       'impl.py:1', ev,
                       support='git grep -n "presentHelper" returns no matches; '
                               'presentHelper is not defined')
+    assert asyncio.run(review.evidence_gate([f], repo, 'main')) == []
+
+
+def test_gate_contradiction_check_drops_falsified_absence(repo: Any) -> None:
+    # Pins the contradiction check by itself: the finding's ONLY anchor is the asserted-absent
+    # symbol (grounded in the reviewer's own evidence, and exempt from the fabricated-subject
+    # check), and that symbol is present in the tree. No other check can drop this finding, so
+    # it goes green only while the contradiction check runs.
+    _add_code_file(repo, 'impl.py', 'def presentHelper():\n    return 1\n')
+    ev = [('$ git show HEAD:impl.py', 'def presentHelper():\n    return 1')]
+    f = _gate_finding('presentHelper is undefined and will raise at call time',
+                      'impl.py:1', ev,
+                      support='presentHelper is not defined anywhere in the module')
     assert asyncio.run(review.evidence_gate([f], repo, 'main')) == []
 
 
@@ -776,6 +1041,18 @@ def test_git_line_count_matches_splitlines(repo: Any) -> None:
         assert got == len(content.splitlines()), (name, got, content)
 
 
+def test_file_info_working_tree_uses_disk_line_count(repo: Any) -> None:
+    # A working-tree review (marsha diff) validates a modified tracked file against its on-disk
+    # line count (the uncommitted change is what is under review), not its stale committed count.
+    # HEAD (feature) has a.txt at 4 lines; grow it on disk to 8 (uncommitted).
+    with open(f'{repo}/a.txt', 'w') as f:
+        f.write('l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n')
+    disk = asyncio.run(review._file_info('a.txt', repo, 'main', {}, working_tree=True))
+    assert disk == (True, 8)  # the on-disk (working-tree) length, not HEAD's 4
+    committed = asyncio.run(review._file_info('a.txt', repo, 'main', {}, working_tree=False))
+    assert committed == (True, 4)  # the committed (HEAD) length
+
+
 def test_gate_drops_finding_with_no_evidence(repo: Any) -> None:
     # A finding reported without any git probe is unverified (mandatory probing failed to force one)
     # -> dropped, however plausible it looks. This is the backstop when the loop gave up.
@@ -860,6 +1137,55 @@ def test_symbol_present_tri_state_on_grep_error(repo: Any) -> None:
     assert asyncio.run(review._symbol_present('zzzabsent', repo, {})) is False
     with patch.object(review, '_git', new=AsyncMock(return_value=(2, '', 'fatal: bad'))):
         assert asyncio.run(review._symbol_present('whatever', repo, {})) is None
+
+
+def test_symbol_present_working_tree_mode(repo: Any) -> None:
+    # working_tree=True greps the working tree (not HEAD): a symbol present only in an uncommitted
+    # change is "present", and one deleted from the working tree is "absent" — the opposite of the
+    # committed (HEAD) default. This is the mode the marsha diff review gate runs in.
+    with open(os.path.join(repo, 'a.txt'), 'w') as f:
+        f.write('one\nthree\nfour\nWORKTREE_ONLY\n')  # drops TWO, adds WORKTREE_ONLY (uncommitted)
+    assert asyncio.run(review._symbol_present('TWO', repo, {}, working_tree=False)) is True
+    assert asyncio.run(review._symbol_present('TWO', repo, {}, working_tree=True)) is False
+    assert asyncio.run(review._symbol_present('WORKTREE_ONLY', repo, {}, working_tree=False)) is False
+    assert asyncio.run(review._symbol_present('WORKTREE_ONLY', repo, {}, working_tree=True)) is True
+    with open(os.path.join(repo, 'new.py'), 'w') as f:
+        f.write('UNTRACKED_ONLY = True\n')
+    assert asyncio.run(review._symbol_present(
+        'UNTRACKED_ONLY', repo, {}, working_tree=True)) is True
+
+
+def test_collect_personas_results_incomplete_not_clean() -> None:
+    # With fail_on_incomplete, any reviewer failure is fatal, even when another reviewer returned
+    # findings that a later critique or evidence gate could remove. Without the flag, survivors are
+    # preserved; a complete review is unaffected.
+    f: Finding = {'name': 'n', 'label': 'A1', 'severity': 'MAJOR',
+                  'location': 'a.py:1', 'desc': 'd'}
+    with pytest.raises(Exception, match='did not complete'):
+        personas._collect_personas_results([Exception('x'), Exception('y')], 2, True)
+    with pytest.raises(Exception, match='did not complete'):
+        personas._collect_personas_results([Exception('x'), []], 2, True)
+    with pytest.raises(Exception, match='did not complete'):
+        personas._collect_personas_results([Exception('x'), [f]], 2, True)
+    assert personas._collect_personas_results([Exception('x'), []], 2, False) == []
+    assert personas._collect_personas_results([Exception('x'), [f]], 2, False) == [f]
+    assert personas._collect_personas_results([[f], [f]], 2, True) == [f, f]
+
+
+def test_run_personas_propagates_price_limit_from_concurrent_reviewers() -> None:
+    # asyncio.gather(return_exceptions=True) returns PriceLimitExceeded as a result. The persona
+    # panel must propagate it to the CLI's price-limit handler instead of translating it into a
+    # generic incomplete-review error.
+    class CappedMapper:
+        async def run(self, _user: str) -> str:
+            raise stats.PriceLimitExceeded('estimated spend reached --max-price')
+
+    with patch.object(personas, 'get_mapper', return_value=CappedMapper()), \
+            patch.object(personas, 'is_local_backend', return_value=False):
+        with pytest.raises(stats.PriceLimitExceeded, match='max-price'):
+            asyncio.run(personas.run_personas(
+                [('Kit', 'reviewer', 1), ('Ari', 'reviewer', 2)],
+                'Review this change.', None, None, fail_on_incomplete=True))
 
 
 def test_gate_drops_cited_file_match_in_unrelated_command(repo: Any) -> None:
@@ -1078,6 +1404,74 @@ def test_review_pass_merges_evidence_across_rounds(repo: Any) -> None:
         ('$ git show HEAD:calc.py', 'def compute_total():\n    return x + y')]
 
 
+def test_review_pass_preserves_distinct_findings_at_same_line(repo: Any) -> None:
+    findings: list[Finding] = [
+        {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+         'location': 'src/api.py:20', 'desc': 'the version check is skipped',
+         'support': 'The request path never checks the version.'},
+        {'name': 'Eli', 'label': 'A2', 'severity': 'MAJOR',
+         'location': 'src/api.py:20', 'desc': 'the request body is read twice',
+         'support': 'The second read sees an empty stream.'},
+    ]
+
+    async def fake_personas(*args: Any, **kwargs: Any) -> list[Finding]:
+        return findings
+
+    with patch.object(review, 'run_personas', new=fake_personas):
+        result = asyncio.run(review._review_pass(
+            [('Sage', 'body', 1), ('Eli', 'body', 2)], 'msg', 'm', 'main', 'main', 0,
+            '', tools.ToolContext(phase='review', workdir=repo), {}, {}, None, 1, False))
+    assert [finding['desc'] for finding in result] == [
+        'the version check is skipped', 'the request body is read twice']
+
+
+def test_working_tree_review_pass_marks_critic_code_mode(repo: Any) -> None:
+    finding: list[Finding] = [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                               'location': 'a.txt:2', 'desc': 'uncommitted defect',
+                               'support': 'I read the changed code.'}]
+    received: list[bool] = []
+
+    async def fake_personas(*args: Any, **kwargs: Any) -> list[Finding]:
+        return finding
+
+    async def fake_critic(*args: Any, **kwargs: Any) -> str:
+        received.append(bool(kwargs.get('working_tree')))
+        return ''
+
+    with patch.object(review, 'run_personas', new=fake_personas), \
+         patch.object(review, 'critic_gate', new=fake_critic):
+        result = asyncio.run(review._review_pass(
+            [('Sage', 'body', 1)], 'msg', 'm', 'main', 'main', 0, '',
+            tools.ToolContext(phase='review', workdir=repo, notes=[]),
+            {}, {}, None, 0, False, working_tree=True))
+    assert result == finding
+    assert received == [True]
+
+
+def test_review_pass_forwards_spec_decisions_to_critic(repo: Any) -> None:
+    # The review gate records decisions that bind the run; the critic gate (the fourth pass,
+    # scope-line refutation) only works if _review_pass forwards them through.
+    finding: list[Finding] = [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                               'location': 'a.txt:2', 'desc': 'uncommitted defect'}]
+    received: list[Any] = []
+
+    async def fake_personas(*args: Any, **kwargs: Any) -> list[Finding]:
+        return finding
+
+    async def fake_critic(*args: Any, **kwargs: Any) -> str:
+        received.append(kwargs.get('spec_decisions'))
+        return ''
+
+    decisions = ['DECISION: the bar']
+    with patch.object(review, 'run_personas', new=fake_personas), \
+         patch.object(review, 'critic_gate', new=fake_critic):
+        asyncio.run(review._review_pass(
+            [('Sage', 'body', 1)], 'msg', 'm', 'main', 'main', 0, '',
+            tools.ToolContext(phase='review', workdir=repo, notes=[]),
+            {}, {}, None, 0, False, spec_decisions=decisions))
+    assert received == [decisions]
+
+
 # --- the conventions gate -----------------------------------------------------
 
 
@@ -1090,17 +1484,22 @@ def test_conventions_gate_rebuts_and_noobjections(repo: Any) -> None:
             pass
 
         async def run(self, *a: Any, **k: Any) -> Any:
-            return '[Sage-A1] - this repo uses no type hints anywhere'
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    '[Sage-A1] - this repo uses no type hints anywhere\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
 
     class QuietMapper:
         system = ''
         model = 'm'
 
         def __init__(self, *a: Any, **k: Any) -> None:
-            pass
+            self.calls = 0
 
         async def run(self, *a: Any, **k: Any) -> Any:
-            return 'NO OBJECTIONS'
+            self.calls += 1
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    'NO OBJECTIONS\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
 
     finding: list[Finding] = [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
                 'location': 'a.txt:2', 'desc': 'add type hints'}]
@@ -1114,11 +1513,13 @@ def test_conventions_gate_rebuts_and_noobjections(repo: Any) -> None:
         out = asyncio.run(
             review.conventions_gate(finding, ctx, 'm', 'main', 'main'))
     assert 'Sage-A1' in out and 'type hints' in out
+    quiet = QuietMapper()
     with patch.object(tools, '_maybe_compact_tool_history', new=no_compact), \
-         patch.object(review, 'get_mapper', new=lambda *a, **k: QuietMapper()):
+         patch.object(review, 'get_mapper', new=lambda *a, **k: quiet):
         out = asyncio.run(
             review.conventions_gate(finding, ctx, 'm', 'main', 'main'))
     assert out == ''
+    assert quiet.calls == 1
 
 
 def test_critic_gate_refutes_and_noobjections(repo: Any) -> None:
@@ -1132,17 +1533,22 @@ def test_critic_gate_refutes_and_noobjections(repo: Any) -> None:
             pass
 
         async def run(self, *a: Any, **k: Any) -> Any:
-            return '[Sage-A1] - compute_total is called at calc.py:40'
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    '[Sage-A1] - compute_total is called at calc.py:40\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
 
     class QuietMapper:
         system = ''
         model = 'm'
 
         def __init__(self, *a: Any, **k: Any) -> None:
-            pass
+            self.calls = 0
 
         async def run(self, *a: Any, **k: Any) -> Any:
-            return 'NO OBJECTIONS'
+            self.calls += 1
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    'NO OBJECTIONS\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
 
     finding: list[Finding] = [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
                 'location': 'a.txt:2', 'desc': 'compute_total is never called'}]
@@ -1155,10 +1561,134 @@ def test_critic_gate_refutes_and_noobjections(repo: Any) -> None:
          patch.object(review, 'get_mapper', new=lambda *a, **k: RefuteMapper()):
         out = asyncio.run(_CRITIC_GATE(finding, ctx, 'm', 'main', 'main'))
     assert 'Sage-A1' in out and 'calc.py:40' in out
+    quiet = QuietMapper()
     with patch.object(tools, '_maybe_compact_tool_history', new=no_compact), \
-         patch.object(review, 'get_mapper', new=lambda *a, **k: QuietMapper()):
+         patch.object(review, 'get_mapper', new=lambda *a, **k: quiet):
         out = asyncio.run(_CRITIC_GATE(finding, ctx, 'm', 'main', 'main'))
     assert out == ''
+    assert quiet.calls == 1
+
+
+def test_parse_refutations_maps_critic_lines() -> None:
+    # The critic's report is NO OBJECTIONS or one "[Name-Label] - <sentence>" line per
+    # refuted finding; parse it into a finding-ID -> refutation map. Malformed lines are
+    # ignored: a parse failure must never refute a finding.
+    assert review.parse_refutations('') == {}
+    assert review.parse_refutations('NO OBJECTIONS') == {}
+    assert review.parse_refutations(
+        '[Cleo-A12] - the prompt includes the CLI rules at typescript.py:1500') == {
+            'Cleo-A12': 'the prompt includes the CLI rules at typescript.py:1500'}
+    out = review.parse_refutations(
+        '[Cleo-A12] - the prompt includes the CLI rules at typescript.py:1500\n'
+        '[Rosa-A17] - the existing helper also uses mkdtemp without cleanup\n'
+        'Everything else stands.')
+    assert out == {
+        'Cleo-A12': 'the prompt includes the CLI rules at typescript.py:1500',
+        'Rosa-A17': 'the existing helper also uses mkdtemp without cleanup',
+    }
+    # A line without an exact [Name-Label] is prose, not a refutation.
+    assert review.parse_refutations('CleoA12 is wrong because the code says so') == {}
+    assert review.parse_refutations('[Cleo A12] - a space in the label') == {}
+
+
+def test_critic_gate_in_working_tree_mode_targets_staged_code(repo: Any) -> None:
+    class Mapper:
+        n_results = 1
+        model = 'm'
+        system = ''
+
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        async def run(self, messages: Any) -> str:
+            self.calls.append(messages)
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    'NO OBJECTIONS\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
+
+    finding: list[Finding] = [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                               'location': 'a.txt:2', 'desc': 'a current change'}]
+    ctx = tools.ToolContext(phase='review', workdir=repo, notes=[])
+    mapper = Mapper()
+    with patch.object(review, 'get_mapper', return_value=mapper):
+        result = asyncio.run(_CRITIC_GATE(
+            finding, ctx, 'm', 'main', 'main', working_tree=True))
+    assert result == ''
+    request = mapper.calls[0][0]['content']
+    assert 'git show :<path>' in request
+    assert 'git show HEAD:<path>' not in request
+
+
+def test_critic_gate_requests_behavior_claims_checked_against_own_knowledge(repo: Any) -> None:
+    # The critic must be told to check claims about language/runtime/toolchain behavior against
+    # its OWN knowledge and to refute misstatements of established behavior — the failure class
+    # (a false claim like "this syntax is invalid") that a source-cited-only standard lets pass.
+    # The no-source-cited ground remains reserved for claims that rest on external facts.
+    class QuietMapper:
+        system = ''
+        model = 'm'
+
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        async def run(self, messages: Any) -> str:
+            self.calls.append(messages)
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    'NO OBJECTIONS\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
+
+    finding: list[Finding] = [{'name': 'Ezra', 'label': 'A4', 'severity': 'MAJOR',
+                               'location': 'm.py:69', 'desc': 'invalid except syntax'}]
+    ctx = tools.ToolContext(phase='review', workdir=repo, notes=[])
+    mapper = QuietMapper()
+    with patch.object(review, 'get_mapper', return_value=mapper):
+        result = asyncio.run(_CRITIC_GATE(finding, ctx, 'm', 'main', 'main'))
+    assert result == ''
+    request = mapper.calls[0][0]['content']
+    assert 'own knowledge of that behavior' in request
+    assert 'misstates' in request
+    assert 'ungrounded assertion' in request
+    # The no-source-cited ground is scoped to external facts, not standard behavior: the request
+    # must not tell the critic to pass behavior claims on that ground.
+    assert 'not a reason to let one' in request
+    # No decisions recorded in this run: the fourth pass has no ground to stand on, and the
+    # request must not pretend it does (the pass-4 instruction names the section, but the
+    # decisions block itself is absent).
+    assert 'Decisions recorded in this run (binding' not in request
+
+
+def test_critic_gate_carries_recorded_decisions(repo: Any) -> None:
+    # A decision's explicit out-of-scope line is binding on the run: when the run recorded
+    # decisions, the critic's request carries them (the ground for the fourth pass) so a finding
+    # demanding behavior beyond the bar can be refuted by citing the decision's number.
+    class QuietMapper:
+        system = ''
+        model = 'm'
+
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        async def run(self, messages: Any) -> str:
+            self.calls.append(messages)
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    'NO OBJECTIONS\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
+
+    finding: list[Finding] = [{'name': 'Ezra', 'label': 'A4', 'severity': 'MAJOR',
+                               'location': 'm.py:69', 'desc': 'oracle misses the CLI contract'}]
+    ctx = tools.ToolContext(phase='review', workdir=repo, notes=[])
+    mapper = QuietMapper()
+    with patch.object(review, 'get_mapper', return_value=mapper):
+        result = asyncio.run(_CRITIC_GATE(
+            finding, ctx, 'm', 'main', 'main',
+            spec_decisions=['DECISION: keep project checks black-box\n'
+                            'SCOPE: verify the CLI and HTTP contracts; no fixture coverage']))
+    assert result == ''
+    request = mapper.calls[0][0]['content']
+    assert 'Decisions recorded in this run (binding' in request
+    assert 'keep project checks black-box' in request
+    assert 'out of scope for this iteration' in request
+    assert 'citing the decision' in request
 
 
 def test_archivist_clearance_parses_verdicts(repo: Any) -> None:
@@ -1174,9 +1704,11 @@ def test_archivist_clearance_parses_verdicts(repo: Any) -> None:
             pass
 
         async def run(self, *a: Any, **k: Any) -> Any:
-            return ('[B9] - CLEARED (tools.py:2101)\n'
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    '[B9] - CLEARED (tools.py:2101)\n'
                     '[C5] - STILL-RAISED\n'
-                    '[D7] - UNCLEAR')
+                    '[D7] - UNCLEAR\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
 
     class WatchmanMapper:
         system = ''
@@ -1229,7 +1761,10 @@ def test_archivist_clearance_conflicting_verdicts_is_unclear(repo: Any) -> None:
             pass
 
         async def run(self, *a: Any, **k: Any) -> Any:
-            return '[B9] - STILL-RAISED\n[B9] - CLEARED'
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    '[B9] - STILL-RAISED\n'
+                    '[B9] - CLEARED\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
 
     candidates = [{'label': 'B9', 'thread_id': 'PRRT_B9', 'location': 'tools.py:2101',
                    'desc': 'fixed gap', 'replies': []}]
@@ -1466,7 +2001,9 @@ def test_archivist_clearance_downgrades_unvalidated_clear(repo: Any) -> None:
             pass
 
         async def run(self, *a: Any, **k: Any) -> Any:
-            return '[B9] - CLEARED (tools.py:2101)'
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    '[B9] - CLEARED (tools.py:2101)\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
 
     class WatchmanMapper:
         system = ''
@@ -1512,8 +2049,14 @@ def test_archivist_clearance_retries_on_no_verdict(repo: Any) -> None:
 
         async def run(self, *a: Any, **k: Any) -> Any:
             if self.flaky:
-                return 'I need to inspect the file before deciding.'
-            return '[B9] - CLEARED (tools.py:2101)'
+                # A terminal response with no recognized verdict line (the r29 flake): the
+                # attempt loop retries once with a fresh ledger.
+                return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                        'I need to inspect the file before deciding.\n'
+                        f'{tools.LITERAL_BLOCK_CLOSE}')
+            return (f'$ submit {tools.LITERAL_BLOCK_OPEN}\n'
+                    '[B9] - CLEARED (tools.py:2101)\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
 
     class WatchmanMapper:
         system = ''
@@ -1660,9 +2203,9 @@ def test_review_loop_revises_when_gate_rebuts(repo: Any, capsys: Any) -> None:
     assert 'Previous review round' in panel_calls[1]
     assert 'conventions review' in panel_calls[1]
     assert '[Sage-A1]' in panel_calls[1]
-    # The revision round tells the reviewer to drop rebutted findings unless very confident.
+    # The revision round tells the reviewer to drop or defend rebutted findings.
     assert 'Handling the conventions review' in panel_calls[1]
-    assert 'very confident' in panel_calls[1]
+    assert 'DEFEND' in panel_calls[1]
 
 
 def test_review_loop_revises_when_critic_refutes(repo: Any, capsys: Any) -> None:
@@ -1785,6 +2328,294 @@ def test_per_persona_critique_failed_revision_drops_finding(repo: Any) -> None:
             [('Sage', 'body', 1)], findings, 'msg', 'm', 'main', 'main', '',
             ctx, {}, None, None, False))
     assert out == []
+
+
+def test_per_persona_critique_attaches_refutation_to_defended_finding(repo: Any) -> None:
+    # A finding the reviewer re-states (defends) after a refutation carries the critic's
+    # refutation, so the review loop can close a thread the critic refutes two cycles in
+    # a row.
+    finding: Finding = {
+        'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+        'location': 'a.txt:2', 'desc': 'phantomThing is undefined',
+        'support': '',
+        'evidence': [('$ git show HEAD:a.txt', 'one')],
+    }
+    findings: list[Finding] = [finding]
+
+    async def fake_critic(findings: Any, tool_ctx: Any, model: Any, base_name: Any,
+                          base_ref: Any, **k: Any) -> Any:
+        return '[Sage-A1] - phantomThing is defined at a.txt:3'
+
+    async def fake_panel(reviewers: Any, message: Any, model: Any, stage: Any, **k: Any) -> Any:
+        # The reviewer defends: it re-submits the finding under its own label.
+        return [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:3',
+                 'desc': 'defended finding', 'support': '', 'evidence': []}]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'critic_gate', new=fake_critic), \
+         patch.object(review, 'run_personas', new=fake_panel):
+        out = asyncio.run(review._per_persona_critique(
+            [('Sage', 'body', 1)], findings, 'msg', 'm', 'main', 'main', '',
+            ctx, {}, None, None, False))
+    assert [f['desc'] for f in out] == ['defended finding']
+    assert out[0]['refutation'] == 'phantomThing is defined at a.txt:3'
+
+
+def test_per_persona_critique_no_refutation_key_without_defense(repo: Any) -> None:
+    # The refutation attaches only to a finding that keeps its exact [Name-Label]: a finding
+    # the reviewer rewords (new label) or never refuted carries no refutation.
+    findings: list[Finding] = [
+        {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+         'desc': 'phantomThing is undefined', 'support': '', 'evidence': []},
+        {'name': 'Sage', 'label': 'B1', 'severity': 'MINOR', 'location': 'a.txt:9',
+         'desc': 'unrefuted finding', 'support': '', 'evidence': []}]
+
+    async def fake_critic(findings: Any, tool_ctx: Any, model: Any, base_name: Any,
+                          base_ref: Any, **k: Any) -> Any:
+        return '[Sage-A1] - phantomThing is defined at a.txt:3'
+
+    async def fake_panel(reviewers: Any, message: Any, model: Any, stage: Any, **k: Any) -> Any:
+        # A1 is reworded into a new finding (new label); B1 is kept as-is.
+        return [{'name': 'Sage', 'label': 'C1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+                 'desc': 'reworded finding', 'support': '', 'evidence': []},
+                {'name': 'Sage', 'label': 'B1', 'severity': 'MINOR', 'location': 'a.txt:9',
+                 'desc': 'unrefuted finding', 'support': '', 'evidence': []}]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'critic_gate', new=fake_critic), \
+         patch.object(review, 'run_personas', new=fake_panel):
+        out = asyncio.run(review._per_persona_critique(
+            [('Sage', 'body', 1)], findings, 'msg', 'm', 'main', 'main', '',
+            ctx, {}, None, None, False))
+    assert [f['desc'] for f in out] == ['reworded finding', 'unrefuted finding']
+    assert all('refutation' not in f for f in out)
+
+
+def test_per_persona_revision_requires_complete_panel_when_requested(repo: Any) -> None:
+    finding: Finding = {
+        'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+        'location': 'a.txt:2', 'desc': 'phantomThing is undefined',
+        'support': '', 'evidence': [],
+    }
+
+    async def fake_critic(*args: Any, **kwargs: Any) -> str:
+        return '[Sage-A1] - phantomThing is defined at a.txt:3'
+
+    async def failed_revision(*args: Any, **kwargs: Any) -> list[Finding]:
+        assert kwargs['fail_on_incomplete'] is True
+        raise RuntimeError('revision provider failed')
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'critic_gate', new=fake_critic), \
+            patch.object(review, 'run_personas', new=failed_revision):
+        with pytest.raises(RuntimeError, match='revision provider failed'):
+            asyncio.run(review._per_persona_critique(
+                [('Sage', 'body', 1)], [finding], 'msg', 'm', 'main', 'main', '',
+                ctx, {}, None, None, False, fail_on_incomplete=True))
+
+
+def test_review_pass_propagates_incomplete_failure_policy_to_revision(
+        repo: Any) -> None:
+    finding: Finding = {
+        'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+        'location': 'a.txt:2', 'desc': 'phantomThing is undefined',
+        'support': '', 'evidence': [],
+    }
+    calls = {'n': 0}
+
+    async def panel(*args: Any, **kwargs: Any) -> list[Finding]:
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return [finding]
+        assert kwargs['fail_on_incomplete'] is True
+        raise RuntimeError('revision provider failed')
+
+    async def fake_critic(*args: Any, **kwargs: Any) -> str:
+        return '[Sage-A1] - phantomThing is defined at a.txt:3'
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'critic_gate', new=fake_critic), \
+            patch.object(review, 'run_personas', new=panel):
+        with pytest.raises(RuntimeError, match='revision provider failed'):
+            asyncio.run(review._review_pass(
+                [('Sage', 'body', 1)], 'msg', 'm', 'main', 'main', 0, '',
+                ctx, {}, {}, None, 1, False, fail_on_incomplete=True))
+
+
+def test_conventions_rereview_reruns_only_rebutted_reviewer(repo: Any) -> None:
+    # The gate rebuts Sage's finding: only Sage re-runs. Eli's finding carries forward
+    # untouched (not re-run, not re-accumulated), so a one-line rebuttal does not re-read
+    # the diff across the whole panel.
+    sage: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                     'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+                     'evidence': [('$ git show HEAD:a.txt', 'one\nTWO\nthree')]}
+    eli: Finding = {'name': 'Eli', 'label': 'A2', 'severity': 'MAJOR',
+                    'location': 'b.txt:4', 'desc': 'other thing', 'support': '',
+                    'evidence': []}
+    calls: list[Any] = []
+
+    async def fake_panel(reviewers: Any, message: Any, model: Any, stage: Any, **k: Any) -> Any:
+        calls.append(reviewers)
+        assert [r[0] for r in reviewers] == ['Sage']  # only the rebutted reviewer re-runs
+        assert 'Previous review round' in message
+        assert 'conventions review' in message
+        assert '[Sage-A1]' in message
+        assert 'DEFEND' in message
+        return [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+                 'desc': 'defended finding', 'support': '', 'evidence': []}]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=fake_panel):
+        findings, ran = asyncio.run(review._conventions_rereview(
+            [('Sage', 'body', 1), ('Eli', 'body', 2)], [sage, eli],
+            '[Sage-A1] - a convention', 'msg', 'm', ctx, {}, {}, '', None, None,
+            False))
+    assert len(calls) == 1  # one surgical re-run, not one per panel reviewer
+    assert [f['desc'] for f in findings] == ['defended finding', 'other thing']
+    assert findings[1] is eli  # carried forward untouched
+    assert [f['desc'] for f in ran] == ['defended finding']  # only Sage re-ran
+
+
+def test_conventions_rereview_defended_finding_carries_rebuttal(repo: Any) -> None:
+    # A finding the reviewer re-states (defends) after the gate's rebuttal carries it, so the
+    # review loop can pair it with the thread's earlier rebuttals and close the thread when the
+    # gate rebuts the re-raise.
+    finding: Finding = {
+        'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+        'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+        'evidence': [('$ git show HEAD:a.txt', 'one\nTWO')],
+    }
+
+    async def fake_panel(*args: Any, **kwargs: Any) -> list[Finding]:
+        # The reviewer defends: it re-submits the finding under its own label.
+        return [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+                 'desc': 'defended finding', 'support': '', 'evidence': []}]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=fake_panel):
+        out, _ran = asyncio.run(review._conventions_rereview(
+            [('Sage', 'body', 1)], [finding], '[Sage-A1] - a convention', 'msg', 'm',
+            ctx, {}, {}, '', None, None, False))
+    assert [f['desc'] for f in out] == ['defended finding']
+    assert out[0]['refutation'] == 'a convention'
+
+
+def test_conventions_rereview_malformed_preamble_reruns_full_panel(repo: Any) -> None:
+    # A rebuttal the gate's report does not tie to any prior finding (a malformed line) names
+    # no reviewer, so the full panel re-runs against the raw preamble: a malformed gate line
+    # must not silently drop the rebuttal.
+    sage: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                     'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+                     'evidence': []}
+    eli: Finding = {'name': 'Eli', 'label': 'A2', 'severity': 'MAJOR',
+                    'location': 'b.txt:4', 'desc': 'other thing', 'support': '',
+                    'evidence': []}
+    calls: list[Any] = []
+
+    async def fake_panel(reviewers: Any, message: Any, model: Any, stage: Any, **k: Any) -> Any:
+        calls.append((reviewers, message))
+        return [sage, eli]
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=fake_panel):
+        findings, ran = asyncio.run(review._conventions_rereview(
+            [('Sage', 'body', 1), ('Eli', 'body', 2)], [sage, eli],
+            'the codebase does not do this, fix it', 'msg', 'm', ctx, {}, {}, '',
+            None, None, False))
+    assert len(calls) == 1
+    assert [r[0] for r in calls[0][0]] == ['Sage', 'Eli']  # the whole panel re-runs
+    assert 'Previous review round' in calls[0][1]
+    assert 'the codebase does not do this' in calls[0][1]
+    assert findings is ran  # nothing was carried forward
+
+
+def test_conventions_rereview_failed_revision_drops_rebutted_finding(repo: Any) -> None:
+    # A reviewer the gate rebuts, whose revision yields no findings, has the rebutted finding
+    # dropped: the revision did not re-establish it, so it does not survive the re-review.
+    sage: Finding = {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+                     'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+                     'evidence': []}
+    eli: Finding = {'name': 'Eli', 'label': 'A2', 'severity': 'MAJOR',
+                    'location': 'b.txt:4', 'desc': 'other thing', 'support': '',
+                    'evidence': []}
+
+    async def fake_panel(*args: Any, **kwargs: Any) -> list[Finding]:
+        return []  # the revision yields no findings
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=fake_panel):
+        out, ran = asyncio.run(review._conventions_rereview(
+            [('Sage', 'body', 1), ('Eli', 'body', 2)], [sage, eli],
+            '[Sage-A1] - a convention', 'msg', 'm', ctx, {}, {}, '', None, None,
+            False))
+    assert [f['desc'] for f in out] == ['other thing']
+    assert ran == []
+
+
+def test_conventions_rereview_failure_policy_propagates(repo: Any) -> None:
+    finding: Finding = {
+        'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR',
+        'location': 'a.txt:2', 'desc': 'bad thing', 'support': '',
+        'evidence': [],
+    }
+
+    async def failed_revision(*args: Any, **kwargs: Any) -> list[Finding]:
+        assert kwargs['fail_on_incomplete'] is True
+        raise RuntimeError('revision provider failed')
+
+    ctx = tools.ToolContext(phase='review', workdir='.', notes=[], require_evidence=True)
+    with patch.object(review, 'run_personas', new=failed_revision):
+        with pytest.raises(RuntimeError, match='revision provider failed'):
+            asyncio.run(review._conventions_rereview(
+                [('Sage', 'body', 1)], [finding], '[Sage-A1] - a convention', 'msg',
+                'm', ctx, {}, {}, '', None, None, False, fail_on_incomplete=True))
+
+
+def test_review_pass_rereviews_only_rebutted_reviewer(repo: Any) -> None:
+    # Round 2 of the review loop re-runs only the reviewer the gate rebutted: the other
+    # reviewer's finding carries forward untouched, and its round-0 evidence is not
+    # re-accumulated (it was already gathered when the finding was produced).
+    round1: list[Finding] = [
+        {'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+         'desc': 'bad thing', 'support': '',
+         'evidence': [('$ git show HEAD:a.txt', 'one\nTWO\nthree')]},
+        {'name': 'Eli', 'label': 'A2', 'severity': 'MAJOR', 'location': 'b.txt:4',
+         'desc': 'other thing', 'support': '',
+         'evidence': [('$ git show HEAD:b.txt', 'four\nfive')]},
+    ]
+    calls: list[Any] = []
+
+    async def fake_personas(reviewers: Any, message: Any, model: Any, stage: Any,
+                            **k: Any) -> Any:
+        calls.append([r[0] for r in reviewers])
+        if len(calls) == 1:
+            return round1
+        assert calls[-1] == ['Sage']  # only the rebutted reviewer re-runs in round 2
+        return [{'name': 'Sage', 'label': 'A1', 'severity': 'MAJOR', 'location': 'a.txt:2',
+                 'desc': 'bad thing', 'support': '', 'evidence': []}]
+
+    async def fake_critic(*args: Any, **kwargs: Any) -> str:
+        return ''
+
+    async def fake_gate(*args: Any, **kwargs: Any) -> str:
+        return '[Sage-A1] - a convention'
+
+    with patch.object(review, 'run_personas', new=fake_personas), \
+            patch.object(review, 'critic_gate', new=fake_critic), \
+            patch.object(review, 'conventions_gate', new=fake_gate):
+        out = asyncio.run(review._review_pass(
+            [('Sage', 'body', 1), ('Eli', 'body', 2)], 'msg', 'm', 'main', 'main', 1, '',
+            tools.ToolContext(phase='review', workdir=repo, notes=[]),
+            {}, {}, None, 0, False))
+    assert len(calls) == 2  # round 0 (full panel) + one surgical round-2 re-run
+    assert [f['desc'] for f in out] == ['bad thing', 'other thing']
+    eli = [f for f in out if f['name'] == 'Eli'][0]
+    # Eli's finding was carried forward: its evidence is the round-0 ledger exactly once.
+    assert eli['evidence'] == [('$ git show HEAD:b.txt', 'four\nfive')]
+    sage = [f for f in out if f['name'] == 'Sage'][0]
+    # Sage's re-stated finding keeps the code it read in round 0 (the round-2 ledger is empty
+    # because the reviewer re-stated the finding without re-probing).
+    assert sage['evidence'] == [('$ git show HEAD:a.txt', 'one\nTWO\nthree')]
 
 
 def test_corroborated_keeps_only_recurring_concerns() -> None:
@@ -1971,7 +2802,10 @@ def test_run_review_end_to_end_with_real_personas(repo: Any, capsys: Any) -> Non
             self.n += 1
             if self.n == 1:
                 return '$ git show HEAD:a.txt'
-            return 'A1 [MAJOR] a.txt:2 - bad thing\nI confirmed the defect with git show HEAD:a.txt.'
+            payload = ('A1 [MAJOR] a.txt:2 - bad thing\n'
+                       'I confirmed the defect with git show HEAD:a.txt.')
+            return (f'$ submit-review {tools.LITERAL_BLOCK_OPEN}\n{payload}\n'
+                    f'{tools.LITERAL_BLOCK_CLOSE}')
 
     async def no_compact(messages: Any, mapper: Any, ctx: Any, debug: bool = False) -> Any:
         return messages
