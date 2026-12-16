@@ -1,16 +1,16 @@
 """Target-language backends and their registry.
 
-The core keeps all orchestration; it delegates the language-specific leaves to the
-backend bound for the run. `select()` binds one from the CLI's --target (by id or
-alias); `current()` is what the core calls at each leaf. Only `python` is wired in
-this change; the registry + dispatch are ready for `rust` (#183) and later targets.
+The core keeps all orchestration; it delegates language-specific leaves to the
+backend bound for the run.
 """
 
 from marsha.backends.base import LanguageBackend
 from marsha.backends.python import PythonBackend
+from marsha.backends.rust import RustBackend
+from marsha.backends.typescript import TypeScriptBackend
 
-__all__ = ['LanguageBackend', 'PythonBackend', 'DEFAULT_TARGET', 'available',
-           'resolve_target', 'select', 'current']
+__all__ = ['LanguageBackend', 'PythonBackend', 'RustBackend', 'TypeScriptBackend',
+           'DEFAULT_TARGET', 'available', 'resolve_target', 'select', 'current']
 
 DEFAULT_TARGET = 'python'
 
@@ -61,3 +61,5 @@ def current() -> LanguageBackend:
 
 
 register(PythonBackend())
+register(RustBackend())
+register(TypeScriptBackend())

@@ -112,18 +112,33 @@ class LanguageBackend:
 
     # --- layout / validation --------------------------------------------------
 
+    def project_root(self, fn: str) -> str | None:
+        """Output directory for a multi-file project, or None for legacy flat output."""
+        return None
+
+    @property
+    def inline_oracle(self) -> bool:
+        """Whether oracle tests are stored in the implementation source rather than a file."""
+        return False
+
+    def oracle_from_source(self, source: str) -> str:
+        """Extract the oracle text used by diagnosis/correction from a source artifact."""
+        return source
+
+    def implementation_from_source(self, source: str) -> str:
+        """Return implementation-only source for diagnosis and implementation repair."""
+        return source
+
+    def replace_inline_oracle(self, source_path: str, oracle_markdown: str) -> None:
+        """Replace an inline oracle after the oracle-correction stage."""
+        raise NotImplementedError
+
     def compose(self, impl: str, oracle: str) -> dict[str, str]:
-        """Compose an implementation doc and the canonical oracle doc into the
-        on-disk layout: an ordered {path: content} mapping. The oracle is
-        harness-owned and the impl is produced against it, so recomposing on
-        every write keeps the impl path from touching the oracle in any layout."""
+        """Compose an implementation doc and canonical oracle into relative-path artifacts."""
         raise NotImplementedError
 
     def validate_markdown(self, doc: str, kind: str, name: str) -> bool:
-        """Validate an LLM markdown response against the artifact contract.
-        kind is 'oracle' (the test suite; name is the function name), 'impl'
-        (implementation + optional manifest; name is the function name), or
-        'unit' (a single file whose first header must be `name` verbatim)."""
+        """Validate an LLM markdown response against this backend's artifact contract."""
         raise NotImplementedError
 
     # --- toolchain leaves -------------------------------------------------------
