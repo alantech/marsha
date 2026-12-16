@@ -36,15 +36,20 @@ def test_registry_resolves_python_by_id_and_alias() -> None:
     assert backends.current().id == 'python'
 
 
-def test_registry_rejects_unknown_target() -> None:
+def test_registry_resolves_rust_typescript_and_rejects_unknown_target() -> None:
+    assert backends.resolve_target('rust').id == 'rust'
+    assert backends.resolve_target('typescript').id == 'typescript'
+    assert backends.resolve_target('ts').id == 'typescript'
     try:
-        backends.resolve_target('rust')
+        backends.resolve_target('unknown-target')
         assert False, 'expected an exception'
-    except Exception as e:
-        assert 'python' in str(e)
-
+    except Exception as exc:
+        assert 'python' in str(exc)
+        assert 'rust' in str(exc)
+        assert 'typescript' in str(exc)
 
 # --- naming / contract ---------------------------------------------------------
+
 
 def test_naming() -> None:
     b = PythonBackend()

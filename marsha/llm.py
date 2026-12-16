@@ -481,6 +481,16 @@ def _impl_editor_message(meta: MarshaMeta, oracle: str,
 {format_findings(findings)}'''
 
 
+def _artifact_root(code_file: str, source_name: str) -> str:
+    """Return the project root from a source artifact's relative backend path."""
+    absolute = os.path.abspath(code_file)
+    suffix = os.path.normpath(source_name)
+    marker = os.sep + suffix
+    if absolute.endswith(marker):
+        return absolute[:-len(marker)] or os.path.abspath(os.curdir)
+    return os.path.dirname(absolute)
+
+
 async def optimize_implementation(
         args: Any, meta: MarshaMeta, files: list[str], debug: bool = False) -> None:
     # Per-phase inner loop for the implementation, run after the candidate already passes the
@@ -491,14 +501,16 @@ async def optimize_implementation(
     if level <= 0:
         return
     b = backends.current()
-    code_file = [file for file in files if file.endswith(
-        b.source_name(meta.filename))][0]
-    test_file = [file for file in files if file.endswith(
-        b.test_name(meta.filename))][0]
+    code_file = next(file for file in files if file.endswith(
+        b.source_name(meta.filename)))
+    test_file = code_file if b.inline_oracle else next(
+        file for file in files if file.endswith(b.test_name(meta.filename)))
     req_files = [file for file in files if file.endswith(b.manifest_name())]
-    req_file = req_files[0] if len(req_files) > 0 else None
-    subdir = os.path.dirname(os.path.abspath(code_file))
-    oracle = cast(str, read_file(test_file))
+    req_file = req_files[0] if req_files else None
+    subdir = _artifact_root(code_file, b.source_name(meta.filename))
+    source = cast(str, read_file(code_file))
+    oracle = (b.oracle_from_source(source) if b.inline_oracle
+              else cast(str, read_file(test_file)))
     # The candidate already passed the oracle, so its declared dependencies are installed in a
     # candidate venv: the installed-env tools can introspect it. Absent a venv, build_commands
     # drops those tools and the phase degrades to the base set.
@@ -518,7 +530,9 @@ async def optimize_implementation(
             # summarize/find-in-file cached before the edit would describe the
             # old content.
             tool_ctx.read_cache = {}
-        current_code = cast(str, read_file(code_file))
+        current_source = cast(str, read_file(code_file))
+        current_code = (b.implementation_from_source(current_source)
+                        if b.inline_oracle else current_source)
         user_message = _impl_review_message(meta, oracle, current_code)
         if i > 0:
             user_message += prior_round_block(prior_findings, prior_preamble)
@@ -544,10 +558,21 @@ async def optimize_implementation(
                 print(
                     f'[Optimize impl] iteration {i + 1}: editor failed, stopping')
             break
-        backup_code = current_code
+        backup_code = current_source
+        backup_files = {
+            path: cast(str, read_file(path))
+            for path in files
+            if b.inline_oracle and os.path.isfile(path)
+        }
         backup_req = cast(str, read_file(req_file)) if (
             req_file and os.path.exists(req_file)) else None
-        write_files_from_markdown(artifact, subdir=subdir)
+        if b.inline_oracle:
+            for name, content in b.compose(artifact, oracle).items():
+                path = os.path.join(subdir, name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                write_file(path, content)
+        else:
+            write_files_from_markdown(artifact, subdir=subdir)
         if read_file(code_file) == backup_code:
             if debug:
                 print(
@@ -559,7 +584,11 @@ async def optimize_implementation(
                 print(f'[Optimize impl] iteration {i + 1}: improvement kept')
             prior_findings, prior_preamble = actionable, preamble
         else:
-            write_file(code_file, backup_code)
+            if b.inline_oracle:
+                for path, content in backup_files.items():
+                    write_file(path, content)
+            else:
+                write_file(code_file, backup_code)
             if backup_req is not None and req_file is not None:
                 write_file(req_file, backup_req)
             if debug:
@@ -850,15 +879,14 @@ async def test_and_fix_files(
     if retries == 0:
         raise Exception('Failed to fix code', meta.filename)
     b = backends.current()
-    # There should only be two files, the test file and the code file
-    test_file = [file for file in files if file.endswith(
-        b.test_name(meta.filename))][0]
-    code_file = [file for file in files if file.endswith(
-        b.source_name(meta.filename))][0]
+    code_file = next(file for file in files if file.endswith(
+        b.source_name(meta.filename)))
+    test_file = code_file if b.inline_oracle else next(
+        file for file in files if file.endswith(b.test_name(meta.filename)))
     req_files = [file for file in files if file.endswith(b.manifest_name())]
-    req_file = req_files[0] if len(req_files) > 0 else None
+    req_file = req_files[0] if req_files else None
     passed, test_results = await b.run_tests(code_file, test_file, req_file, debug)
-    if passed is None:  # If the test suite failed to run, we try again
+    if passed is None:
         log('test suite failed to run; retrying')
         return await test_and_fix_files(meta, files, retries - 1, debug, args)
     log(f'test suite: {"passed" if passed else "FAILED"} (retries left={retries})')
@@ -866,15 +894,13 @@ async def test_and_fix_files(
         if debug:
             print('Test failed, diagnosing the root cause')
             print(test_results)
-        test = cast(str, read_file(test_file))
-        code = cast(str, read_file(code_file))
-        # Diagnose whether the implementation or a test is at fault, then route to the matching
-        # fix. Only one artifact is ever edited per pass: the implementation fix structurally
-        # cannot touch the oracle, and the (spec-anchored, double-checked) test correction is the
-        # only path that may.
+        source = cast(str, read_file(code_file))
+        test = (b.oracle_from_source(source) if b.inline_oracle
+                else cast(str, read_file(test_file)))
+        code = b.implementation_from_source(source)
         verdict = await diagnose_failure(meta, code, test, test_results)
         log(f'diagnosis: fault={verdict["fault"]} - {verdict["reason"]}')
-        subdir = '/'.join(code_file.split('/')[:-1])
+        subdir = _artifact_root(code_file, b.source_name(meta.filename))
         if verdict['fault'] == 'test':
             if debug:
                 print(f'Punting back to the test layer: {verdict["reason"]}')
@@ -882,14 +908,24 @@ async def test_and_fix_files(
                 meta, code, test, test_results, verdict['reason'], debug=debug)
             if args is not None and args.optimize > 0:
                 fixed = await validate_test_correction(
-                    meta, code, test, fixed, verdict['reason'], args, debug=debug, subdir=subdir)
-            write_files_from_markdown(fixed, subdir=subdir)
+                    meta, code, test, fixed, verdict['reason'], args,
+                    debug=debug, subdir=subdir)
+            if b.inline_oracle:
+                b.replace_inline_oracle(code_file, fixed)
+            else:
+                write_files_from_markdown(fixed, subdir=subdir)
         else:
             if debug:
                 print(f'Fixing the implementation: {verdict["reason"]}')
             fixed = await fix_implementation(
                 meta, code, test, test_results, verdict['reason'], debug=debug)
-            write_files_from_markdown(fixed, subdir=subdir)
+            if b.inline_oracle:
+                for name, content in b.compose(fixed, test).items():
+                    path = os.path.join(subdir, name)
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    write_file(path, content)
+            else:
+                write_files_from_markdown(fixed, subdir=subdir)
         # Re-run the tests recursively; the recursion ejects when they pass. The file paths are
         # stable across passes (same directory), so pass the original file list
         # down unchanged.

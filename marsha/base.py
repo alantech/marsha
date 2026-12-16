@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import os
 import signal
 import sys
 import tempfile
@@ -10,7 +11,6 @@ import time
 import traceback
 from collections.abc import Iterable
 from typing import Any, NoReturn, cast
-
 from marsha import backends
 from marsha.config import (resolve_model, resolve_provider, resolve_api_base, is_local_backend,
                            resolve_impl_model, resolve_review_model,
@@ -67,9 +67,9 @@ compile_parser = sub.add_parser(
     help='Compile a .mrsh definition into generated code and a test suite.')
 compile_parser.add_argument('source')
 compile_parser.add_argument('-t', '--target', default='python',
-                            help='Target language for the generated code, by backend id or alias (default: python). Only `python` is wired today; the registry is ready for more.')
+                            help='Target language for generated code by backend id or alias (default: python). Available targets: python, rust, typescript (alias: ts).')
 compile_parser.add_argument('--target-version',
-                            help='Version of the target language the generated code should target, eg 3.12 for Python (where it becomes the project requires-python). Default: the interpreter running Marsha.')
+                            help='Stable target compiler/interpreter version; defaults to the installed version for the selected target.')
 compile_parser.add_argument('-d', '--debug', action='store_true',
                             help='Turn on debug logging')
 compile_parser.add_argument('--trace', action='store_true',
@@ -515,11 +515,13 @@ async def main(args: Any) -> None:
             cands = await generate_code(args, meta, n_results, debug)
         except Exception:
             continue
-        # Early exit if quick and dirty
         if quick_and_dirty:
             print('Writing generated code to files...')
-            for impl, oracle in cands[:2]:
-                write_composed(backend.compose(impl, oracle))
+            project_root = backend.project_root(meta.filename)
+            selected = cands[:1] if project_root is not None else cands[:2]
+            for impl, oracle in selected:
+                write_composed(
+                    backend.compose(impl, oracle), subdir=project_root)
             attempts = attempts + 1
             break
         # Writing generated code to temporary files in preparation for next stages
@@ -530,9 +532,8 @@ async def main(args: Any) -> None:
             tmpdir = tempfile.TemporaryDirectory(
                 suffix=f'_-_{meta.filename}_{idx}')
             tmp_directories.append(tmpdir)
-            file_groups = file_groups + \
-                [write_composed(
-                    backend.compose(impl, oracle), subdir=tmpdir.name)]
+            file_groups = file_groups + [
+                write_composed(backend.compose(impl, oracle), subdir=tmpdir.name)]
         if debug:
             for filename in [filename for file_group in file_groups for filename in file_group]:
                 print(f'# {filename}\n{cast(str, read_file(filename))}\n')
@@ -544,18 +545,27 @@ async def main(args: Any) -> None:
         try:
             done_task_name = await run_parallel_tasks(tasks)
             print('Writing generated code to files...')
-            group = [g for g in file_groups if g[0] == done_task_name][0]
-            source_dest = backend.source_name(meta.filename)
-            copy_file(done_task_name, source_dest)
-            if not args.exclude_main_helper:
-                backend.make_executable(source_dest)
-            test_file = [f for f in group if f.endswith(
-                backend.test_name(meta.filename))][0]
-            copy_file(test_file, backend.test_name(meta.filename))
-            manifests = [f for f in group if f.endswith(
-                backend.manifest_name())]
-            if len(manifests) > 0:
-                copy_file(manifests[0], backend.manifest_name())
+            group = next(g for g in file_groups if g[0] == done_task_name)
+            project_root = backend.project_root(meta.filename)
+            if project_root is not None:
+                candidate_root = tmp_directories[file_groups.index(group)].name
+                project_files = {
+                    os.path.relpath(path, candidate_root): cast(str, read_file(path))
+                    for path in group
+                }
+                write_composed(project_files, subdir=project_root)
+            else:
+                source_dest = backend.source_name(meta.filename)
+                copy_file(done_task_name, source_dest)
+                if not args.exclude_main_helper:
+                    backend.make_executable(source_dest)
+                test_file = next(f for f in group if f.endswith(
+                    backend.test_name(meta.filename)))
+                copy_file(test_file, backend.test_name(meta.filename))
+                manifests = [f for f in group if f.endswith(
+                    backend.manifest_name())]
+                if manifests:
+                    copy_file(manifests[0], backend.manifest_name())
         except Exception as e:
             print('Failed to generate working code.')
             print(e)
