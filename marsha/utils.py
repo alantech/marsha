@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import asyncio
 from asyncio.subprocess import Process
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 import os
+import signal
 import shutil
 import sys
-from typing import cast
+import time
+from typing import TypedDict, cast
+
+from marsha.log import log
 
 
 # A JSON-serializable value: the shape of data that crosses an untyped boundary — a
@@ -179,6 +184,68 @@ def get_filename_from_path(path: str) -> str:
     return os.path.splitext(os.path.basename(path))[0]
 
 
+class _SessionKwargs(TypedDict, total=False):
+    start_new_session: bool
+
+
+def spawn_session_kwargs() -> _SessionKwargs:
+    # On POSIX the child leads its own process group (session), so _kill_and_reap can
+    # stop the whole tree (npm -> turbo -> jest -> a test database) when a command
+    # times out or is cancelled instead of orphaning its descendants, which would
+    # keep running alongside the next run of the same command. Windows has no
+    # process groups, so there is nothing extra to pass.
+    if os.name == 'nt':
+        return {}
+    return {'start_new_session': True}
+
+
+class CommandGate:
+    """Serialize runs of the same command within a process.
+
+    A command is identified by its normalized argv (key). While one run of a
+    command is in flight, any other run of the same command waits for it to
+    finish instead of running in parallel; distinct commands are unaffected.
+    One marsha run is one process, so the process-wide instance (command_gate)
+    spans every command path of the run: the run tool, harness validation, and
+    the validation survey.
+    """
+
+    def __init__(self) -> None:
+        self._locks: dict[tuple[str, ...], asyncio.Lock] = {}
+        self._guard = asyncio.Lock()
+
+    @staticmethod
+    def key(argv: Sequence[str]) -> tuple[str, ...]:
+        # `npm test` and `npm run test` are the same command; key them alike.
+        args = tuple(str(a) for a in argv)
+        if len(args) >= 3 and args[0] == 'npm' and args[1] == 'run':
+            args = (args[0],) + args[2:]
+        return args
+
+    @asynccontextmanager
+    async def hold(self, argv: Sequence[str]) -> AsyncIterator[None]:
+        k = self.key(argv)
+        async with self._guard:
+            lock = self._locks.setdefault(k, asyncio.Lock())
+        started = time.monotonic()
+        await lock.acquire()
+        waited = time.monotonic() - started
+        if waited >= 1.0:
+            # A same-command run was already in flight: report the wait so a trace
+            # shows the serialization instead of looking like a stall.
+            log(f'command gate: `{" ".join(k)}` waited {waited:.1f}s '
+                'for a prior run to finish')
+        try:
+            yield
+        finally:
+            lock.release()
+
+
+# The process-wide command gate: one marsha run is one process, so this is the
+# run-wide serialization of identical commands (see CommandGate).
+command_gate = CommandGate()
+
+
 async def run_subprocess(stream: Process, timeout: float = 60.0,
                          input: bytes | None = None,
                          max_bytes: int | None = None,
@@ -274,11 +341,20 @@ async def _kill_and_reap(stream: Process) -> None:
     """Kill a child that is no longer wanted and reap it so it does not linger as a zombie
     (or leak its transports); a follow-up failure (already gone) is ignored. The kill is
     synchronous, so it runs even when a cancellation makes the reap await fail — in that
-    case the transport's own exit handling reaps the already-dead child."""
+    case the transport's own exit handling reaps the already-dead child.
+
+    A child spawned with ``start_new_session`` leads its own process group (its pgid is
+    its own pid); killing the group stops the whole tree (npm -> turbo -> jest -> a test
+    database), which killing only the direct child would orphan to keep running alongside
+    the next run of the same command. A child that is not a group leader (spawned without
+    it) is killed on its own, as before."""
     try:
-        stream.kill()
+        if os.name != 'nt' and os.getpgid(stream.pid) == stream.pid:
+            os.killpg(stream.pid, signal.SIGKILL)
+        else:
+            stream.kill()
     except OSError:
-        # Ignore 'no such process' error
+        # Ignore 'no such process' errors (the child, or its group, is already gone)
         pass
     try:
         await stream.wait()

@@ -3,9 +3,11 @@
 import asyncio
 import os
 import sys
+import time
 from typing import Any
 
-from marsha.utils import run_subprocess, write_file_no_follow
+from marsha.utils import (CommandGate, run_subprocess, spawn_session_kwargs,
+                          write_file_no_follow)
 
 
 def test_run_subprocess_timeout_kills_and_reaps() -> None:
@@ -193,6 +195,116 @@ def test_write_file_no_follow_refuses_symlink(tmp_path: Any) -> None:
     regular = tmp_path / 'regular.txt'
     write_file_no_follow(str(regular), 'hello')
     assert regular.read_text() == 'hello'
+
+
+def test_spawn_session_kwargs() -> None:
+    # On POSIX the child leads its own process group (so a timeout can stop its whole tree);
+    # on Windows there are no process groups, so nothing extra is passed.
+    if os.name == 'nt':
+        assert spawn_session_kwargs() == {}
+    else:
+        assert spawn_session_kwargs() == {'start_new_session': True}
+
+
+def test_run_subprocess_timeout_kills_the_whole_process_group(tmp_path: Any) -> None:
+    # A child spawned with start_new_session leads its own process group. On timeout the whole
+    # group is killed, so the tree (here a shell's backgrounded coprocess, standing in for
+    # turbo/jest/a test database) stops instead of being orphaned to run alongside the next
+    # run of the same command.
+    pidfile = tmp_path / 'grandchild.pid'
+
+    async def scenario() -> None:
+        proc = await asyncio.create_subprocess_exec(
+            'sh', '-c',
+            f'sleep 300 & printf %s "$!" > {pidfile}; wait',
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            **spawn_session_kwargs())
+        try:
+            await run_subprocess(proc, timeout=2)
+            raise AssertionError('expected the read to time out')
+        except Exception:
+            pass
+
+    asyncio.run(scenario())
+    grandchild = int(pidfile.read_text().strip())
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            return  # dead: the group kill reached the shell's backgrounded coprocess
+        time.sleep(0.05)
+    raise AssertionError('the grandchild survived the group kill')
+
+
+def test_command_gate_key_normalizes_npm_run() -> None:
+    # `npm test` and `npm run test` are the same command and key alike; other shapes are
+    # untouched.
+    assert CommandGate.key(['npm', 'run', 'test']) == CommandGate.key(['npm', 'test'])
+    assert CommandGate.key(['npm', 'run', 'build']) == ('npm', 'build')
+    assert CommandGate.key(['make', 'test']) == ('make', 'test')
+    assert CommandGate.key(['npm', 'run']) == ('npm', 'run')
+
+
+def test_command_gate_serializes_same_command() -> None:
+    # While one run of a command is in flight, another run of the same command (in either
+    # spelling) waits for it to finish: the peak in-flight count for one command is 1.
+    gate = CommandGate()
+    in_flight = 0
+    peak = 0
+
+    async def hold(argv: list[str]) -> None:
+        nonlocal in_flight, peak
+        async with gate.hold(argv):
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+
+    async def scenario() -> None:
+        await asyncio.gather(hold(['npm', 'test']), hold(['npm', 'run', 'test']))
+
+    asyncio.run(scenario())
+    assert peak == 1
+
+
+def test_command_gate_allows_distinct_commands_in_parallel() -> None:
+    # The gate serializes per command, not globally: two distinct commands are both in the
+    # gate at once (their hold intervals overlap).
+    gate = CommandGate()
+    intervals: dict[str, tuple[float, float]] = {}
+
+    async def hold(argv: list[str], name: str) -> None:
+        async with gate.hold(argv):
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            await asyncio.sleep(0.05)
+            intervals[name] = (start, loop.time())
+
+    async def scenario() -> None:
+        await asyncio.gather(hold(['npm', 'build'], 'a'), hold(['make', 'test'], 'b'))
+
+    asyncio.run(scenario())
+    (a_start, a_end), (b_start, b_end) = intervals['a'], intervals['b']
+    assert a_start < b_end and b_start < a_end
+
+
+def test_command_gate_releases_on_exception() -> None:
+    # A holder that raises does not wedge the gate: the next run of the same command
+    # acquires it without waiting.
+    gate = CommandGate()
+
+    async def scenario() -> None:
+        try:
+            async with gate.hold(['npm', 'test']):
+                raise ValueError('boom')
+        except ValueError:
+            pass
+        async with asyncio.timeout(2):
+            async with gate.hold(['npm', 'run', 'test']):
+                pass
+
+    asyncio.run(scenario())
 
 
 def test_write_file_no_follow_windows_fallback_refuses_symlink(
