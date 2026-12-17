@@ -13,6 +13,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import types
 from typing import Any, Generator, Iterator
 
@@ -2127,6 +2128,37 @@ def test_validation_timeouts_are_blocking_failures(tmp_path: Any) -> None:
     assert len(checks) == 1
     assert checks[0].status == 'failed' and checks[0].blocking
     assert 'timed out' in checks[0].output
+
+
+def test_validation_and_run_tool_never_overlap_the_same_command(tmp_path: Any) -> None:
+    # The process-wide command gate spans every command path of a run: while the run tool is
+    # running a command, the harness validation of the SAME command waits for it to finish
+    # first (and vice versa), so the two never execute in parallel on the same machine.
+    # Each child records its start time; a serialized run starts after the prior one's sleep
+    # is essentially done, a parallel overlap would start near-simultaneously.
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    log = tmp_path / 'starts.log'
+    (repo / 'mark.py').write_text(
+        'import time\n'
+        f'with open({str(log)!r}, "a") as f:\n'
+        '    f.write(f"{time.monotonic():.4f}\\n")\n'
+        'time.sleep(0.6)\n')
+    wl = [tools.RunRule((sys.executable,), 'python [args]')]
+
+    async def scenario() -> tuple[str, tuple[bool, str]]:
+        run_result, validation = await asyncio.gather(
+            tools.run_tool([sys.executable, 'mark.py'],
+                           tools.ToolContext(workdir=str(repo), run_whitelist=wl)),
+            diff._run_validation(str(repo), f'{sys.executable} mark.py'))
+        return run_result, validation
+
+    run_result, (passed, _output) = asyncio.run(scenario())
+    assert run_result.startswith('[exit 0]')
+    assert passed
+    starts = [float(line) for line in log.read_text().splitlines()]
+    assert len(starts) == 2
+    assert max(starts) - min(starts) >= 0.5  # the second started only after the first ended
 
 
 def test_propose_refine_refreshes_staleness_baseline(tmp_path: Any) -> None:

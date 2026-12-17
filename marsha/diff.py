@@ -59,7 +59,7 @@ from marsha.review import (REVIEW_CONTEXT_LIMIT, REVIEW_REASONING_EFFORT, REVIEW
                            evidence_gate, working_tree_clean, working_tree_diff_stat)
 from marsha.spec_check import analyze_spec
 from marsha.spec_decision import format_spec_decisions
-from marsha.utils import run_subprocess
+from marsha.utils import command_gate, run_subprocess, spawn_session_kwargs
 
 # Leave the per-call ceiling effectively out of the way for long native-backend implementations;
 # the invocation-wide --max-price guard is the practical bound on model work.
@@ -617,20 +617,24 @@ async def _run_validation(cwd: str, cmd: str) -> tuple[bool, str]:
         return False, f'validation could not be run: {e}'
     if not argv:
         return False, 'validation could not be run: validation command is empty'
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=cwd, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=tools._scrubbed_env())
-    except Exception as e:
-        return False, f'validation could not be run: {e}'
-    try:
-        out, _err = await run_subprocess(
-            proc, VALIDATION_TIMEOUT, tail_bytes=VALIDATION_OUTPUT_TAIL_BYTES)
-    except Exception as e:
-        if 'timeout' in str(e).lower():
-            return False, f'validation timed out after {VALIDATION_TIMEOUT}s: {e}'
-        return False, f'validation failed while running: {e}'
+    # The process-wide command gate serializes runs of this command, so this run waits for
+    # any prior run of it (the run tool, a survey, an earlier cycle) to finish first instead
+    # of overlapping it on the same machine.
+    async with command_gate.hold(argv):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env=tools._scrubbed_env(), **spawn_session_kwargs())
+        except Exception as e:
+            return False, f'validation could not be run: {e}'
+        try:
+            out, _err = await run_subprocess(
+                proc, VALIDATION_TIMEOUT, tail_bytes=VALIDATION_OUTPUT_TAIL_BYTES)
+        except Exception as e:
+            if 'timeout' in str(e).lower():
+                return False, f'validation timed out after {VALIDATION_TIMEOUT}s: {e}'
+            return False, f'validation failed while running: {e}'
     return (proc.returncode == 0, (out or '').strip()[-4000:])
 
 
@@ -667,27 +671,32 @@ async def _validation_survey(
         if debug:
             debug_print(f'[diff] validation survey running: `{display}`')
         blocking = True
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                env=tools._scrubbed_env())
-        except Exception as error:
-            status, output, blocking = 'unavailable', str(error), False
-        else:
+        # Same gate as the primary command: a survey command never overlaps a prior run of
+        # itself (the current tree's survey and the baseline survey use the same commands).
+        async with command_gate.hold(argv):
             try:
-                out, _err = await run_subprocess(
-                    proc, VALIDATION_TIMEOUT, tail_bytes=VALIDATION_OUTPUT_TAIL_BYTES)
-                code = proc.returncode if proc.returncode is not None else -1
-                output = (out or '').strip()
-                status = 'passed' if code == 0 else 'failed'
+                proc = await asyncio.create_subprocess_exec(
+                    *argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    env=tools._scrubbed_env(), **spawn_session_kwargs())
             except Exception as error:
-                output = str(error)
-                if 'timeout' in output.lower():
-                    output = f'validation timed out after {VALIDATION_TIMEOUT}s: {output}'
-                else:
-                    output = f'validation failed while running: {output}'
-                status = 'failed'
+                status, output, blocking = 'unavailable', str(error), False
+            else:
+                try:
+                    out, _err = await run_subprocess(
+                        proc, VALIDATION_TIMEOUT,
+                        tail_bytes=VALIDATION_OUTPUT_TAIL_BYTES)
+                    code = proc.returncode if proc.returncode is not None else -1
+                    output = (out or '').strip()
+                    status = 'passed' if code == 0 else 'failed'
+                except Exception as error:
+                    output = str(error)
+                    if 'timeout' in output.lower():
+                        output = (f'validation timed out after {VALIDATION_TIMEOUT}s: '
+                                  f'{output}')
+                    else:
+                        output = f'validation failed while running: {output}'
+                    status = 'failed'
         baseline = baseline_by_command.get(display)
         if baseline is not None:
             same_baseline_failure = (

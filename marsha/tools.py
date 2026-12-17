@@ -58,7 +58,8 @@ from marsha.context import (
 from marsha.llm_client import get_client
 from marsha.log import debug_print, log
 from marsha.mappers import get_mapper
-from marsha.utils import JSON, run_subprocess, write_file_no_follow
+from marsha.utils import (JSON, command_gate, run_subprocess, spawn_session_kwargs,
+                          write_file_no_follow)
 
 # Safety cap on how many tool rounds one generation may spend issuing commands
 # before the stage falls back to its normal retry logic (the last, still-a-command
@@ -2590,15 +2591,19 @@ async def run_tool(args: list[str], ctx: ToolContext | None = None) -> str:
 
 
 async def _run_spawn(args: list[str], root: str) -> str:
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *args, cwd=root, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=_scrubbed_env())
-        out, _err = await run_subprocess(
-            proc, RUN_TIMEOUT, tail_bytes=RUN_MAX_BYTES)
-    except Exception as e:
-        return f'error: run could not be run (timed out or failed): {e}'
+    # The process-wide command gate serializes runs of the same command, so a run of, e.g.,
+    # `npm test` here never overlaps a prior run of it from any path (harness validation, the
+    # survey, an earlier round or fork): the prior run must finish first.
+    async with command_gate.hold(args):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args, cwd=root, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env=_scrubbed_env(), **spawn_session_kwargs())
+            out, _err = await run_subprocess(
+                proc, RUN_TIMEOUT, tail_bytes=RUN_MAX_BYTES)
+        except Exception as e:
+            return f'error: run could not be run (timed out or failed): {e}'
     code = proc.returncode if proc.returncode is not None else -1
     body = (out or '').strip()
     if len(body) > RUN_RESULT_CHAR_LIMIT:
