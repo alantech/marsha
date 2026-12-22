@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import time
+from types import SimpleNamespace
 from typing import Any, cast
 
 import openai
@@ -8,7 +10,7 @@ from openai.types.chat import ChatCompletion
 
 from marsha.config import is_local_backend, resolve_model, resolve_strong_model
 from marsha.log import log, progress
-from marsha.llm_client import get_client
+from marsha.llm_client import get_client, using_chatgpt_auth, using_codex_access_token
 from marsha.mappers.base import (BaseMapper, ContextOverflowError,
                                  MAX_EMPTY_RESPONSE_RETRIES)
 from marsha.stats import (ensure_price_limit, ensure_usage_available,
@@ -108,6 +110,119 @@ async def retry_chat_completion(query: dict[str, Any], model: str | None = None,
             raise Exception('Could not execute chat completion')
 
 
+def _to_responses_input_item(message: dict[str, Any]) -> dict[str, Any]:
+    # Marsha conversations only ever contain user/assistant text (the tool interface is a
+    # prompt-level fake terminal, not API tool calls). Assistant turns use output_text
+    # parts, the Responses API's shape for prior assistant messages.
+    content = message.get('content')
+    text = content if isinstance(content, str) else str(content)
+    if message.get('role') == 'assistant':
+        return {'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': text}]}
+    return {'role': 'user', 'content': [{'type': 'input_text', 'text': text}]}
+
+
+async def _retry_one_response(query: dict[str, Any], model: str, max_tries: int,
+                              label: str, codex_backend: bool = False) -> Any:
+    # One Responses API candidate with the same retry/escalation/usage-accounting behavior
+    # as retry_chat_completion. The returned object is a lightweight shim (model,
+    # output_text, usage) shaped for stats.stage_update, which reads
+    # usage.prompt_tokens/completion_tokens and the cached slice. On the Codex backend
+    # the request must stream (stream=false is rejected with "Stream must be set to
+    # true"), so the SDK's streaming helper collects the final response instead.
+    client = cast(openai.AsyncOpenAI, get_client())
+    log(f'-> {label}: request sent (model={model})')
+    t1 = time.time()
+    empty_response_retries = 0
+    while True:
+        ensure_price_limit(model)
+        try:
+            if codex_backend:
+                async with client.responses.stream(model=model, **query) as stream:
+                    out = await stream.get_final_response()
+            else:
+                out = await client.responses.create(model=model, **query)
+        except openai.BadRequestError as e:
+            if getattr(e, 'code', None) == 'context_length_exceeded':
+                # Same escalation as the chat path (a ChatGPT sign-in is never a local
+                # backend, so the strong model is always reachable here).
+                if not is_local_backend() and model != resolve_strong_model():
+                    model = resolve_strong_model()
+                else:
+                    raise ContextOverflowError(
+                        f'prompt exceeds context window: {e}')
+            max_tries = max_tries - 1
+            if max_tries == 0:
+                raise e
+            time.sleep(3 / max_tries)
+        except Exception as e:
+            max_tries = max_tries - 1
+            if max_tries == 0:
+                raise e
+            time.sleep(3 / max_tries)
+        else:
+            t2 = time.time()
+            usage = getattr(out, 'usage', None)
+            total_tokens = usage.total_tokens if usage is not None else 9001
+            cached_tokens = 0
+            input_tokens = output_tokens = 0
+            if usage is not None:
+                details = getattr(usage, 'input_tokens_details', None)
+                cached_tokens = getattr(details, 'cached_tokens', 0) or 0
+                input_tokens = usage.input_tokens
+                output_tokens = usage.output_tokens
+                record_usage(model, input_tokens, output_tokens,
+                             cached_tokens=cached_tokens)
+            else:
+                ensure_usage_available()
+            content = out.output_text
+            if (not isinstance(content, str) or not content.strip()) \
+                    and empty_response_retries < MAX_EMPTY_RESPONSE_RETRIES:
+                empty_response_retries += 1
+                log(f'<= {label}: empty response (model={model}); retry '
+                    f'{empty_response_retries}/{MAX_EMPTY_RESPONSE_RETRIES}')
+                continue
+            progress(f'Chat query took {prettify_time_delta(t2 - t1)}, '
+                     f'started at {prettify_time_delta(t1 - t0)}, '
+                     f'ms/chars = {(t2 - t1) * 1000 / total_tokens}')
+            if usage is not None and cached_tokens:
+                log(f'<= {label}: done in {prettify_time_delta(t2 - t1)} '
+                    f'(model={model}, cached {cached_tokens:,}/{input_tokens:,} '
+                    'input tokens)')
+            else:
+                log(f'<= {label}: done in {prettify_time_delta(t2 - t1)} '
+                    f'(model={model})')
+            return SimpleNamespace(
+                model=model,
+                output_text=content,
+                usage=SimpleNamespace(
+                    prompt_tokens=input_tokens,
+                    completion_tokens=output_tokens,
+                    total_tokens=total_tokens,
+                    prompt_tokens_details=SimpleNamespace(
+                        cached_tokens=cached_tokens)) if usage is not None else None)
+
+
+async def retry_responses_completion(query: dict[str, Any], model: str | None = None,
+                                     max_tries: int = 3, n_results: int = 1,
+                                     label: str | None = None,
+                                     codex_backend: bool = False) -> list[Any]:
+    """Responses API analog of retry_chat_completion, used when running on a ChatGPT
+    account sign-in or a Codex access token: both reference implementations (OpenCode,
+    Pi) drive these credentials through the Responses API, and the subscription's models
+    are not guaranteed to accept Chat Completions. The API has no multi-candidate `n`, so
+    n_results fans out into that many concurrent requests. Returns one result object
+    (model, output_text, usage) per candidate, in order."""
+    if model is None:
+        model = resolve_model()
+    label = label or 'llm'
+    if n_results <= 1:
+        return [await _retry_one_response(query, model, max_tries, label, codex_backend)]
+    return list(await asyncio.gather(*(
+        _retry_one_response(dict(query), model, max_tries, label, codex_backend)
+        for _ in range(n_results))))
+
+
 class ChatGPTMapper(BaseMapper):
     """ChatGPT-based mapper class"""
 
@@ -145,6 +260,10 @@ class ChatGPTMapper(BaseMapper):
         # dicts is a whole prior conversation (the tool-use follow-up calls).
         if isinstance(user_request, str):
             user_request = [{'role': 'user', 'content': user_request}]
+        if using_codex_access_token():
+            return await self._transform_responses(user_request, codex_backend=True)
+        if using_chatgpt_auth():
+            return await self._transform_responses(user_request, codex_backend=False)
         query_obj: dict[str, Any] = {
             'messages': [{
                 'role': 'system',
@@ -165,3 +284,31 @@ class ChatGPTMapper(BaseMapper):
             stats.stage_update(self.stats_stage, [res])
 
         return [choice.message.content for choice in res.choices] if self.n_results > 1 else res.choices[0].message.content
+
+    async def _transform_responses(self, user_request: list[dict[str, Any]],
+                                   codex_backend: bool) -> Any:
+        # The ChatGPT account sign-in and Codex access token paths speak the Responses
+        # API (see retry_responses_completion) instead of Chat Completions.
+        query_obj: dict[str, Any] = {
+            'instructions': self.system,
+            'input': [_to_responses_input_item(message) for message in user_request],
+            # Nothing is persisted server-side (matching how Pi treats these tokens);
+            # reasoning is never fed back across calls, so encrypted reasoning content
+            # is not requested.
+            'store': False,
+        }
+        if self.max_tokens is not None and not codex_backend:
+            # The Codex backend rejects a requested output limit, so it is only sent to
+            # the regular Responses API.
+            query_obj['max_output_tokens'] = self.max_tokens
+        if self.reasoning_effort is not None:
+            query_obj['reasoning'] = {'effort': self.reasoning_effort}
+        # The Responses API has no `seed`; best-effort reproducibility is unavailable on
+        # this path.
+        results = await retry_responses_completion(
+            query_obj, self.model, self.max_retries, self.n_results, self.label,
+            codex_backend=codex_backend)
+        if self.stats_stage is not None:
+            stats.stage_update(self.stats_stage, results)
+        contents = [result.output_text for result in results]
+        return contents if self.n_results > 1 else contents[0]

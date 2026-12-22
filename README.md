@@ -123,7 +123,11 @@ Each review loop is driven by a panel of named review **personas**. In every ite
 
 Each flag takes a comma-separated list whose entries are either a built-in persona name (e.g. `sage`) or a path to a custom persona file (e.g. `./sharona.md`); omit a flag to run that loop's default set. `--optimize-severity major,minor,nit` (default all three) chooses which finding severities the editor acts on.
 
-In order to use the compiler, Marsha needs to know which LLM to send requests to. By default it uses the OpenAI API, which requires the following environment variables to be set:
+In order to use the compiler, Marsha needs to know which LLM to send requests to. The simplest option is your ChatGPT account: run `marsha login` to sign in with your browser (OAuth — no API key needed), and Marsha will run on your ChatGPT subscription. The tokens are stored next to the config file with owner-only permissions, refreshed automatically as they expire, and removed with `marsha logout` (which also revokes them). A ChatGPT sign-in takes precedence over an OpenAI API key from the environment or config file; set the `force_api_key` config key (`marsha config set force_api_key true`) to ignore the sign-in and require a paid API key instead. The sign-in only applies to the default OpenAI endpoint — a custom `api_base` (e.g. a local llama.cpp server) keeps its own key handling.
+
+If your ChatGPT workspace (Business/Enterprise) blocks third-party app sign-in, use a **Codex access token** instead: create one in the ChatGPT admin console at [Access tokens](https://chatgpt.com/admin/access-tokens), then set it as the `CODEX_ACCESS_TOKEN` environment variable or the `codex_access_token` config key (`marsha config set codex_access_token <token>`). Marsha then runs on your workspace subscription through the Codex backend — the same credential `codex exec` uses for headless automation, documented in [OpenAI's access token guide](https://developers.openai.com/codex/enterprise/access-tokens). This is a workspace credential, not a Platform API key: it only works against `chatgpt.com/backend-api/codex` (streaming Responses API), not `api.openai.com`. A Codex access token takes precedence over a ChatGPT sign-in and a paid API key unless `force_api_key` is set.
+
+Otherwise, by default Marsha uses the OpenAI API, which requires the following environment variables to be set:
 
 * `OPENAI_ORG`
 * `OPENAI_SECRET_KEY` (or `OPENAI_API_KEY`)
@@ -138,7 +142,7 @@ The config file is a JSON file read from the standard configuration location for
 * macOS: `~/Library/Application Support/marsha/config.json`
 * Windows: `%LOCALAPPDATA%\marsha\config.json`
 
-It supports the keys `provider`, `api_base`, `api_key`, `claude_api_key`, `model`, and `model_strong`. The default model for code generation is `gpt-6-luna` (`claude-sonnet-5` with the anthropic provider); `model_strong` (default `gpt-5.6-terra`, `claude-opus-5` with the anthropic provider) is used for the test-fixing stage and as the escalation target when a prompt exceeds the model's context.
+It supports the keys `provider`, `api_base`, `api_key`, `claude_api_key`, `codex_access_token`, `force_api_key`, `model`, and `model_strong`. The default model for code generation is `gpt-6-luna` (`claude-sonnet-5` with the anthropic provider); `model_strong` (default `gpt-5.6-terra`, `claude-opus-5` with the anthropic provider) is used for the test-fixing stage and as the escalation target when a prompt exceeds the model's context.
 
 The `marsha config` subcommand manages this file for you (see `marsha help config`):
 

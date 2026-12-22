@@ -71,6 +71,158 @@ def test_chatgpt_retries_empty_completion_and_records_both_responses() -> None:
     assert record.call_count == 2
 
 
+def test_chatgpt_uses_chat_completions_without_a_sign_in() -> None:
+    captured: list[dict[str, Any]] = []
+
+    async def create(**query: object) -> SimpleNamespace:
+        captured.append(dict(query))
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content='answer'), finish_reason='stop')],
+            usage=SimpleNamespace(total_tokens=3, prompt_tokens=2, completion_tokens=1))
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch.object(chatgpt, 'using_chatgpt_auth', return_value=False), \
+            patch.object(chatgpt, 'using_codex_access_token', return_value=False), \
+            patch('marsha.mappers.chatgpt.record_usage'):
+        result = asyncio.run(
+            chatgpt.ChatGPTMapper(system='system', model='gpt-6-luna').run('prompt'))
+
+    assert result == 'answer'
+    assert captured[0]['messages'] == [
+        {'role': 'system', 'content': 'system'},
+        {'role': 'user', 'content': 'prompt'}]
+
+
+def test_chatgpt_sign_in_maps_request_to_responses_api() -> None:
+    captured: list[dict[str, Any]] = []
+
+    async def create(**query: object) -> SimpleNamespace:
+        captured.append(dict(query))
+        return SimpleNamespace(
+            output_text='answer',
+            usage=SimpleNamespace(
+                input_tokens=2, output_tokens=1, total_tokens=3,
+                input_tokens_details=SimpleNamespace(cached_tokens=0)))
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch.object(chatgpt, 'using_chatgpt_auth', return_value=True), \
+            patch.object(chatgpt, 'using_codex_access_token', return_value=False), \
+            patch('marsha.mappers.chatgpt.record_usage') as record:
+        mapper = chatgpt.ChatGPTMapper(
+            system='system', model='gpt-6-luna', max_tokens=4096,
+            reasoning_effort='high')
+        result = asyncio.run(mapper.run([
+            {'role': 'user', 'content': 'first'},
+            {'role': 'assistant', 'content': 'draft'},
+            {'role': 'user', 'content': 'second'},
+        ]))
+
+    assert result == 'answer'
+    query = captured[0]
+    assert query['model'] == 'gpt-6-luna'
+    assert query['instructions'] == 'system'
+    assert query['input'] == [
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'first'}]},
+        {'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'draft'}]},
+        {'role': 'user', 'content': [{'type': 'input_text', 'text': 'second'}]}]
+    assert query['store'] is False
+    assert query['max_output_tokens'] == 4096
+    assert query['reasoning'] == {'effort': 'high'}
+    record.assert_called_once_with('gpt-6-luna', 2, 1, cached_tokens=0)
+
+
+def test_chatgpt_sign_in_fans_out_n_candidates() -> None:
+    calls: list[bool] = []
+
+    async def create(**_query: object) -> SimpleNamespace:
+        calls.append(True)
+        return SimpleNamespace(output_text=f'answer-{len(calls)}', usage=None)
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch.object(chatgpt, 'using_chatgpt_auth', return_value=True), \
+            patch.object(chatgpt, 'using_codex_access_token', return_value=False):
+        result = asyncio.run(chatgpt.ChatGPTMapper(
+            system='system', model='gpt-6-luna', n_results=3).run('prompt'))
+
+    assert result == ['answer-1', 'answer-2', 'answer-3']
+    assert len(calls) == 3
+
+
+def test_chatgpt_sign_in_escalates_context_overflow_to_strong_model() -> None:
+    class ContextOverflow(Exception):
+        code = 'context_length_exceeded'
+
+    models: list[str] = []
+
+    async def create(**query: object) -> SimpleNamespace:
+        models.append(str(query['model']))
+        if len(models) == 1:
+            raise ContextOverflow('prompt too long')
+        return SimpleNamespace(
+            output_text='answer',
+            usage=SimpleNamespace(
+                input_tokens=2, output_tokens=1, total_tokens=3,
+                input_tokens_details=SimpleNamespace(cached_tokens=0)))
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch.object(chatgpt, 'using_chatgpt_auth', return_value=True), \
+            patch.object(chatgpt, 'using_codex_access_token', return_value=False), \
+            patch.object(chatgpt, 'is_local_backend', return_value=False), \
+            patch.object(chatgpt, 'resolve_strong_model', return_value='gpt-5.6-terra'), \
+            patch('marsha.mappers.chatgpt.time.sleep'), \
+            patch('marsha.mappers.chatgpt.openai.BadRequestError', ContextOverflow), \
+            patch('marsha.mappers.chatgpt.record_usage') as record:
+        result = asyncio.run(
+            chatgpt.ChatGPTMapper(system='system', model='gpt-6-luna').run('prompt'))
+
+    assert result == 'answer'
+    assert models == ['gpt-6-luna', 'gpt-5.6-terra']
+    record.assert_called_once_with('gpt-5.6-terra', 2, 1, cached_tokens=0)
+
+
+def test_codex_access_token_streams_and_omits_output_limit() -> None:
+    captured: list[dict[str, Any]] = []
+
+    class FakeStream:
+        async def __aenter__(self) -> FakeStream:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get_final_response(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                output_text='answer',
+                usage=SimpleNamespace(
+                    input_tokens=2, output_tokens=1, total_tokens=3,
+                    input_tokens_details=SimpleNamespace(cached_tokens=0)))
+
+    def stream(**query: object) -> FakeStream:
+        captured.append(dict(query))
+        return FakeStream()
+
+    client = SimpleNamespace(responses=SimpleNamespace(stream=stream))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch.object(chatgpt, 'using_codex_access_token', return_value=True), \
+            patch.object(chatgpt, 'using_chatgpt_auth', return_value=False), \
+            patch('marsha.mappers.chatgpt.record_usage') as record:
+        result = asyncio.run(chatgpt.ChatGPTMapper(
+            system='system', model='gpt-6-luna', max_tokens=4096).run('prompt'))
+
+    assert result == 'answer'
+    assert captured[0]['instructions'] == 'system'
+    assert captured[0]['store'] is False
+    # The Codex backend rejects a requested output limit.
+    assert 'max_output_tokens' not in captured[0]
+    record.assert_called_once_with('gpt-6-luna', 2, 1, cached_tokens=0)
+
+
 def test_claude_usage_is_attributed_to_context_fallback_model() -> None:
     class ContextOverflow(Exception):
         def __init__(self) -> None:
