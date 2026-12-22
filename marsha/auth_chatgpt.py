@@ -161,7 +161,8 @@ def _post_form(url: str, params: dict[str, str], timeout: float = 30.0) -> dict[
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = response.read().decode('utf-8')
     except urllib.error.HTTPError as e:
-        raise ChatGPTHTTPError(e.code, e.read().decode('utf-8', 'replace')) from e
+        raise ChatGPTHTTPError(
+            e.code, e.read().decode('utf-8', 'replace')) from e
     except urllib.error.URLError as e:
         raise ChatGPTAuthError(
             f'Could not reach {urllib.parse.urlsplit(url).netloc}: {e.reason}') from e
@@ -204,7 +205,8 @@ def refresh_credentials(creds: ChatGPTCredentials) -> ChatGPTCredentials:
     access = data.get('access_token')
     refresh = data.get('refresh_token')
     if not isinstance(access, str) or not isinstance(refresh, str):
-        raise ChatGPTAuthError('ChatGPT token refresh response was missing tokens.')
+        raise ChatGPTAuthError(
+            'ChatGPT token refresh response was missing tokens.')
     expires_in = data.get('expires_in')
     updated = dict(creds)
     updated['access'] = access
@@ -258,9 +260,11 @@ def parse_callback_query(query: str, expected_state: str) -> tuple[str, str]:
         raise ChatGPTAuthError(f'ChatGPT authorization failed: {error}')
     code = _first(params, 'code')
     if not code:
-        raise ChatGPTAuthError('ChatGPT sign-in did not return an authorization code.')
+        raise ChatGPTAuthError(
+            'ChatGPT sign-in did not return an authorization code.')
     if _first(params, 'state') != expected_state:
-        raise ChatGPTAuthError('ChatGPT sign-in returned an invalid OAuth state.')
+        raise ChatGPTAuthError(
+            'ChatGPT sign-in returned an invalid OAuth state.')
     client_id = _first(params, 'client_id')
     if not client_id:
         raise ChatGPTAuthError(
@@ -319,7 +323,8 @@ def _make_callback_handler(expected_state: str,
                 self.end_headers()
                 return
             params = urllib.parse.parse_qs(parts.query)
-            error = _first(params, 'error_description') or _first(params, 'error')
+            error = _first(params, 'error_description') or _first(
+                params, 'error')
             bad_state = (not error and _first(params, 'state') is not None
                          and _first(params, 'state') != expected_state)
             html = _ERROR_HTML.format(
@@ -353,7 +358,8 @@ def login(open_browser: bool = True,
 
     results: queue.Queue[tuple[str, str]] = queue.Queue()
     # Port 0 = ephemeral: no clash with the Codex CLI / OpenCode / Pi, which pin 1455.
-    server = HTTPServer(('127.0.0.1', 0), _make_callback_handler(state, results))
+    server = HTTPServer(
+        ('127.0.0.1', 0), _make_callback_handler(state, results))
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     redirect_uri = f'http://127.0.0.1:{port}{CALLBACK_PATH}'
@@ -396,7 +402,8 @@ def login(open_browser: bool = True,
     access = data.get('access_token')
     refresh = data.get('refresh_token')
     if not isinstance(access, str) or not isinstance(refresh, str):
-        raise ChatGPTAuthError('ChatGPT sign-in did not return access/refresh tokens.')
+        raise ChatGPTAuthError(
+            'ChatGPT sign-in did not return access/refresh tokens.')
     scopes = str(data.get('scope') or '').split()
     if DIRECT_TOKEN_SCOPE not in scopes:
         raise ChatGPTAuthError(
