@@ -23,6 +23,8 @@ class ConfigFile(TypedDict, total=False):
     api_base: str
     api_key: str
     claude_api_key: str
+    codex_access_token: str
+    force_api_key: str
     model: str
     model_strong: str
 
@@ -60,6 +62,23 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
         'claude_api_key',
         'API key for the anthropic provider. Overridden by the CLAUDE_API_KEY / '
         'ANTHROPIC_API_KEY environment variables.',
+        '(none)',
+        secret=True),
+    ConfigKey(
+        'force_api_key',
+        'Set to true to ignore a ChatGPT account sign-in (`marsha login`) and require a '
+        'paid OpenAI API key (environment variable or the api_key key) instead. By '
+        'default a ChatGPT sign-in takes precedence over a stored API key, since the '
+        'subscription covers the usage.',
+        '(false)'),
+    ConfigKey(
+        'codex_access_token',
+        'Codex access token from the ChatGPT admin console '
+        '(https://chatgpt.com/admin/access-tokens). Runs requests on your ChatGPT '
+        'workspace subscription through the Codex backend '
+        '(chatgpt.com/backend-api/codex). Overridden by the CODEX_ACCESS_TOKEN '
+        'environment variable. Takes precedence over a ChatGPT sign-in and a paid API '
+        'key unless force_api_key is set.',
         '(none)',
         secret=True),
     ConfigKey(
@@ -226,6 +245,26 @@ def resolve_api_key(provider: str | None = None) -> str | None:
     if env_value:
         return env_value
     return load_config_file().get('api_key')
+
+
+_TRUE_VALUES = frozenset({'1', 'true', 'yes', 'on'})
+
+
+def resolve_force_api_key() -> bool:
+    # Config file values are strings, so the boolean is parsed leniently. When true, a
+    # ChatGPT account sign-in (marsha login) is ignored and a paid API key is required.
+    value = load_config_file().get('force_api_key')
+    return value is not None and value.strip().lower() in _TRUE_VALUES
+
+
+def resolve_codex_access_token() -> str | None:
+    # A Codex access token minted in the ChatGPT admin console (see
+    # https://developers.openai.com/codex/enterprise/access-tokens). The environment
+    # variable matches the one Codex CLI itself reads.
+    env_value = os.getenv('CODEX_ACCESS_TOKEN')
+    if env_value:
+        return env_value
+    return load_config_file().get('codex_access_token')
 
 
 def resolve_model() -> str:

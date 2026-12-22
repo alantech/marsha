@@ -12,11 +12,13 @@ import traceback
 from collections.abc import Iterable
 from typing import Any, NoReturn, cast
 from marsha import backends
+from marsha import auth_chatgpt
 from marsha.config import (resolve_model, resolve_provider, resolve_api_base, is_local_backend,
                            resolve_impl_model, resolve_review_model,
                            set_cli_api_base, set_cli_model, set_cli_provider,
                            set_cli_impl_model, set_cli_review_model,
-                           set_cli_impl_reasoning_effort, set_cli_review_reasoning_effort)
+                           set_cli_impl_reasoning_effort, set_cli_review_reasoning_effort,
+                           resolve_force_api_key)
 from marsha.config_cli import run_config
 from marsha.context import discover_models
 from marsha.model_match import apply_available_models
@@ -236,6 +238,18 @@ config_unset_parser = config_sub.add_parser(
 config_unset_parser.add_argument(
     'key', help='The config key to remove; see `marsha config list` for the supported keys.')
 _add_max_price_argument(refine_parser)
+login_parser = sub.add_parser(
+    'login',
+    help='Sign in with your ChatGPT account to run Marsha on your subscription instead of '
+         'a paid API key. Opens a browser for OAuth sign-in and stores the tokens in the '
+         'config directory.')
+login_parser.add_argument(
+    '--no-browser', action='store_true',
+    help='Do not open a browser; just print the sign-in URL (e.g. over SSH). The redirect '
+         'URL can then be pasted back to finish sign-in.')
+logout_parser = sub.add_parser(
+    'logout',
+    help='Sign out of ChatGPT: revoke the stored OAuth tokens and delete them.')
 diff_parser = sub.add_parser(
     'diff',
     help='Implement a design-locked spec (.mrsh, GitHub issue, or Linear ticket) in the '
@@ -319,7 +333,7 @@ def _normalize_argv(argv: list[str]) -> tuple[list[str], bool]:
     # `marsha compile <source> [flags]`. `compile`/`help` are real
     # subcommands; a top-level -h/--help shows the subcommand overview.
     if not argv or argv[0] in ('compile', 'help', 'review', 'refine', 'config',
-                               'diff', '-h', '--help'):
+                               'diff', 'login', 'logout', '-h', '--help'):
         return argv, False
     return ['compile'] + argv, True
 
@@ -349,6 +363,15 @@ def print_help(topic: str | None) -> None:
         '            set and every supported key (with defaults), and set or unset keys.\n'
         '            Example: marsha config list, marsha config set model gpt-5\n'
         '            Actions: list, set (add), unset (remove).\n'
+        '\n'
+        '  login     Sign in with your ChatGPT account to run Marsha on your\n'
+        '            subscription instead of a paid API key. The sign-in takes\n'
+        '            precedence over a stored OpenAI API key unless the force_api_key\n'
+        '            config key is set. Example: marsha login\n'
+        '\n'
+        '  logout    Sign out of ChatGPT: revoke the stored OAuth tokens and delete\n'
+        '            them. Example: marsha logout\n'
+        '\n'
         '  diff      Implement a design-locked spec (.mrsh, GitHub issue, or Linear\n'
         '            ticket) in the current Git repository, with a validation and a\n'
         '            review gate before committing. Example: marsha diff spec.mrsh\n'
@@ -364,10 +387,12 @@ def print_help(topic: str | None) -> None:
     )
     if topic is None:
         print(overview)
-    elif topic in ('compile', 'help', 'review', 'refine', 'config', 'diff'):
+    elif topic in ('compile', 'help', 'review', 'refine', 'config', 'diff',
+                   'login', 'logout'):
         submap = {'compile': compile_parser, 'help': help_parser,
                   'review': review_parser, 'refine': refine_parser,
-                  'config': config_parser, 'diff': diff_parser}
+                  'config': config_parser, 'diff': diff_parser,
+                  'login': login_parser, 'logout': logout_parser}
         print(submap[topic].format_help())
     else:
         print(f'Unknown command: {topic}', file=sys.stderr)
@@ -420,6 +445,10 @@ def run(argv: list[str] | None = None) -> int:
                 config_parser.print_help(sys.stderr)
                 return 2
             return run_config(args)
+        if args.command in ('login', 'logout'):
+            # Like config: sign-in management is local I/O plus OpenAI's auth server, so
+            # it runs without an LLM client or toolchain.
+            return run_chatgpt_auth(args)
         if args.command == 'diff':
             # Like compile and review this is a long headless run (the brief PR-proposal prompt at
             # the end is on stdout; the progress heartbeat is on stderr, so they do not collide).
@@ -435,6 +464,29 @@ def run(argv: list[str] | None = None) -> int:
         print(f'error: {error}', file=sys.stderr)
         print(format_cost(), file=sys.stderr)
         return 1
+
+
+def run_chatgpt_auth(args: Any) -> int:
+    if args.command == 'logout':
+        if auth_chatgpt.logout():
+            print('Signed out of ChatGPT. The stored tokens were revoked and deleted.')
+        else:
+            print('Not signed in to ChatGPT (nothing to remove).')
+        return 0
+    try:
+        auth_chatgpt.login(open_browser=not args.no_browser)
+    except (auth_chatgpt.ChatGPTAuthError, OSError) as e:
+        print(f'error: ChatGPT sign-in failed: {e}', file=sys.stderr)
+        return 1
+    # Warn when the sign-in will not actually be used, so a configured override does not
+    # silently surprise the user on the next run.
+    if resolve_force_api_key():
+        print('Note: force_api_key is set in the config file, so runs will keep using '
+              'your API key until it is unset.')
+    if is_local_backend():
+        print('Note: a custom api_base is configured, so runs will keep using that '
+              'endpoint; the ChatGPT sign-in only applies to the default OpenAI endpoint.')
+    return 0
 
 
 def _setup_runtime(args: Any, require_toolchain: bool = True) -> None:

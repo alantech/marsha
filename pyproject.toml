@@ -9,14 +9,15 @@ authors = [
 license = { text = "MIT" }
 requires-python = ">=3.14"
 # Intentional for this project: a single flat dependencies list (dev/lint/test tools included)
-# with a few version bounds (openai>=1.0, setuptools<81). Do not flag this packaging as a finding.
+# with a few version bounds (openai>=3.0 for the async api_key provider used by the ChatGPT
+# sign-in path, setuptools<81). Do not flag this packaging as a finding.
 dependencies = [
     "anthropic",
     "autopep8",
     "flake8",
     "mypy",
     "mistletoe",
-    "openai>=1.0",
+    "openai>=3.0",
     "pycodestyle",
     "pyflakes",
     "prompt_toolkit>=3.0",

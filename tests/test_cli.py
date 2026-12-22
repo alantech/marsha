@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 import marsha.base as base
+from marsha import auth_chatgpt
 
 
 def test_normalize_argv_maps_bare_form_to_compile() -> None:
@@ -30,6 +31,8 @@ def test_normalize_argv_leaves_subcommands_and_help_alone() -> None:
         'help', 'compile'], False)
     assert base._normalize_argv(['config', 'list']) == ([
         'config', 'list'], False)
+    assert base._normalize_argv(['login']) == (['login'], False)
+    assert base._normalize_argv(['logout']) == (['logout'], False)
     assert base._normalize_argv(['-h']) == (['-h'], False)
     assert base._normalize_argv(['--help']) == (['--help'], False)
     assert base._normalize_argv([]) == ([], False)
@@ -134,6 +137,32 @@ def test_run_dispatches_compile(monkeypatch: Any) -> None:
     monkeypatch.setattr(base, 'main', fake_main)
     assert base.run(['compile', 'x.mrsh']) == 0
     assert calls == ['setup', ('main', 'x.mrsh')]
+
+
+def test_run_dispatches_login_without_runtime_setup(monkeypatch: Any) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(base, '_setup_runtime',
+                        lambda *_a, **_k: calls.append('setup'))
+    monkeypatch.setattr(base, 'resolve_force_api_key', lambda: False)
+    monkeypatch.setattr(base, 'is_local_backend', lambda: False)
+    monkeypatch.setattr(auth_chatgpt, 'login',
+                        lambda **kwargs: calls.append('login'))
+    assert base.run(['login']) == 0
+    assert calls == ['login']
+
+
+def test_run_login_failure_returns_one(monkeypatch: Any, capsys: Any) -> None:
+    def fail(**kwargs: Any) -> None:
+        raise auth_chatgpt.ChatGPTAuthError('browser flow broke')
+    monkeypatch.setattr(auth_chatgpt, 'login', fail)
+    assert base.run(['login']) == 1
+    assert 'browser flow broke' in capsys.readouterr().err
+
+
+def test_run_dispatches_logout(monkeypatch: Any, capsys: Any) -> None:
+    monkeypatch.setattr(auth_chatgpt, 'logout', lambda: True)
+    assert base.run(['logout']) == 0
+    assert 'Signed out' in capsys.readouterr().out
 
 
 def test_run_bare_alias_warns_and_still_compiles(monkeypatch: Any, capsys: Any) -> None:
