@@ -14,7 +14,6 @@ contract (a flat single module beside its test file), so the markdown
 validator enforces it rather than leaving it to the model.
 """
 
-import asyncio
 import json
 import os
 import platform
@@ -39,7 +38,7 @@ from marsha.tools import (
     RunRule, http_get, parse_ddg_html, html_to_text, assert_public_url, truncate,
     run_in_python, SEARCH_RESULT_COUNT, SNIPPET_CHAR_LIMIT, RESULT_CHAR_LIMIT,
 )
-from marsha.utils import read_file, write_file, run_subprocess
+from marsha.utils import create_subprocess_exec, read_file, write_file, run_subprocess
 
 # pyflakes findings that are style noise (the linter previously suppressed them); everything else
 # (e.g. undefined names) is a real problem worth showing the LLM.
@@ -823,7 +822,7 @@ The desired response must look like the following:
                 if not os.path.exists(venv_path):
                     print('Creating virtual environment...')
                     try:
-                        create_venv_stream = await asyncio.create_subprocess_exec(
+                        create_venv_stream = await create_subprocess_exec(
                             python, '-m', 'venv', venv_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                         await run_subprocess(create_venv_stream)
                     except Exception as e:
@@ -833,7 +832,7 @@ The desired response must look like the following:
                 try:
                     pip_exe = f'{venv_path}/Scripts/pip.exe' if platform.system(
                     ) == 'Windows' else f'{venv_path}/bin/pip'
-                    pip_stream = await asyncio.create_subprocess_exec(
+                    pip_stream = await create_subprocess_exec(
                         pip_exe, 'install', '--disable-pip-version-check', '--no-compile', *deps, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     out, err = await run_subprocess(pip_stream, 120)
                     if pip_stream.returncode != 0:
@@ -848,7 +847,7 @@ The desired response must look like the following:
             python_exe = f'{venv_path}/Scripts/python.exe' if platform.system(
             ) == 'Windows' else f'{venv_path}/bin/python'
         try:
-            test_stream = await asyncio.create_subprocess_exec(
+            test_stream = await create_subprocess_exec(
                 python_exe, test_file, '-f', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             stdout, stderr = await run_subprocess(test_stream)
             results = f'''{install_note}{stdout}{stderr}'''

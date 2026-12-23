@@ -122,6 +122,33 @@ def _to_responses_input_item(message: dict[str, Any]) -> dict[str, Any]:
     return {'role': 'user', 'content': [{'type': 'input_text', 'text': text}]}
 
 
+def _response_output_text(response: Any) -> str:
+    """Return Responses text without gluing distinct output messages together.
+
+    The SDK's ``output_text`` convenience property concatenates every output message's text with
+    ``""``. If one item ends in prose and the next starts with a protocol command, that produces
+    ``behavior.$ git ...``: neither valid prose nor a command on its own line. Preserve a newline
+    at the item boundary while keeping the parts within each item byte-for-byte unchanged.
+    """
+    fallback = cast(str, response.output_text)
+    output = getattr(response, 'output', None)
+    if not isinstance(output, (list, tuple)):
+        return fallback
+    messages: list[str] = []
+    for item in output:
+        if getattr(item, 'type', None) != 'message':
+            continue
+        content = getattr(item, 'content', None)
+        if not isinstance(content, (list, tuple)):
+            continue
+        texts = [part.text for part in content
+                 if getattr(part, 'type', None) == 'output_text'
+                 and isinstance(getattr(part, 'text', None), str)]
+        if texts:
+            messages.append(''.join(texts))
+    return '\n'.join(messages) if messages else fallback
+
+
 async def _retry_one_response(query: dict[str, Any], model: str, max_tries: int,
                               label: str, codex_backend: bool = False) -> Any:
     # One Responses API candidate with the same retry/escalation/usage-accounting behavior
@@ -175,7 +202,7 @@ async def _retry_one_response(query: dict[str, Any], model: str, max_tries: int,
                              cached_tokens=cached_tokens)
             else:
                 ensure_usage_available()
-            content = out.output_text
+            content = _response_output_text(out)
             if (not isinstance(content, str) or not content.strip()) \
                     and empty_response_retries < MAX_EMPTY_RESPONSE_RETRIES:
                 empty_response_retries += 1

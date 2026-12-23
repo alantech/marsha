@@ -29,7 +29,7 @@ from marsha.tools import (
     truncate,
 )
 from marsha.backends.typescript_runtime import render_typescript_runtime
-from marsha.utils import run_subprocess
+from marsha.utils import create_subprocess_exec, run_subprocess
 
 
 def _sections(markdown: str) -> list[tuple[str, str]]:
@@ -130,7 +130,7 @@ def _read_package(project: str) -> dict[str, Any] | None:
 
 async def _run_node(project: str, script: str, *args: str) -> tuple[str | None, str]:
     try:
-        process = await asyncio.create_subprocess_exec(
+        process = await create_subprocess_exec(
             'node', '-e', script, *args,
             cwd=project, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await run_subprocess(process, timeout=30)
@@ -518,7 +518,7 @@ Respond only with Markdown sections in this order: `{self.source_name(meta.filen
         if not os.path.isdir(os.path.join(project, 'node_modules')):
             print('Installing TypeScript project dependencies...')
             try:
-                install = await asyncio.create_subprocess_exec(
+                install = await create_subprocess_exec(
                     npm, 'install', '--no-audit', '--no-fund', cwd=project,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                 stdout, stderr = await run_subprocess(install, timeout=300)
@@ -529,7 +529,7 @@ Respond only with Markdown sections in this order: `{self.source_name(meta.filen
             if install.returncode != 0:
                 return None, f'could not run: npm install failed\\n{stdout}{stderr}'
         try:
-            process = await asyncio.create_subprocess_exec(
+            process = await create_subprocess_exec(
                 npm, 'test', cwd=project, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE)
             stdout, stderr = await run_subprocess(process, timeout=180)

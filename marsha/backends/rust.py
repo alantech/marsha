@@ -29,7 +29,7 @@ from marsha.tools import (
     truncate,
 )
 from marsha.backends.rust_runtime import RUNTIME_MODULE, render_rust_main
-from marsha.utils import read_file, run_subprocess, write_file
+from marsha.utils import create_subprocess_exec, read_file, run_subprocess, write_file
 
 _ORACLE_BEGIN = "// MARSHA_ORACLE_BEGIN"
 _ORACLE_END = "// MARSHA_ORACLE_END"
@@ -449,7 +449,7 @@ the corrected Rust source in a rust code fence.
         if not (root / "Cargo.toml").is_file():
             return None, "could not run: Cargo.toml not found"
         try:
-            stream = await asyncio.create_subprocess_exec(
+            stream = await create_subprocess_exec(
                 cargo,
                 "test",
                 "--manifest-path",
@@ -597,7 +597,7 @@ the corrected Rust source in a rust code fence.
         if not ctx.workdir or shutil.which("cargo") is None:
             return None, "cargo or candidate project unavailable"
         try:
-            process = await asyncio.create_subprocess_exec(
+            process = await create_subprocess_exec(
                 "cargo",
                 *arguments,
                 "--manifest-path",

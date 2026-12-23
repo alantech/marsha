@@ -31,7 +31,7 @@ from marsha.personas import (build_registry, dedup_by_location, dedup_findings,
                              personas_dir, position_label, prior_round_block,
                              resolve_loop_reviewers, run_personas)
 from marsha.spec_decision import format_spec_decisions
-from marsha.utils import run_subprocess
+from marsha.utils import create_subprocess_exec, run_subprocess
 
 # External context (a PR body + comments, or a Linear ticket) and the diff itself can be
 # large; bound both so a huge change cannot blow the reviewer's context budget or OOM a run.
@@ -85,7 +85,7 @@ def linear_available() -> bool:
 async def _run(cmd: str, *args: str, cwd: str | None = None, timeout: float = 60, input: bytes | None = None, max_bytes: int | None = None) -> tuple[int | None, str, str]:
     stdin = subprocess.PIPE if input is not None else subprocess.DEVNULL
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             cmd, *args, cwd=cwd, stdin=stdin,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError as e:
@@ -1590,7 +1590,7 @@ async def _git_line_count(ref: str, path: str, cwd: str | None) -> int | None:
     # line bound. Matches str.splitlines(): a final line without a trailing newline still counts,
     # and blank lines count. Returns None if the object cannot be read.
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             'git', 'show', f'{ref}:{path}', cwd=cwd,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL)
