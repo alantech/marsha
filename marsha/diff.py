@@ -59,7 +59,7 @@ from marsha.review import (REVIEW_CONTEXT_LIMIT, REVIEW_REASONING_EFFORT, REVIEW
                            evidence_gate, working_tree_clean, working_tree_diff_stat)
 from marsha.spec_check import analyze_spec
 from marsha.spec_decision import format_spec_decisions
-from marsha.utils import run_subprocess
+from marsha.utils import create_subprocess_exec, run_subprocess
 
 # Leave the per-call ceiling effectively out of the way for long native-backend implementations;
 # the invocation-wide --max-price guard is the practical bound on model work.
@@ -88,7 +88,7 @@ _THREAD_SIMILARITY = 0.4
 DIFF_SOURCE_LIMIT = 48_000
 # The timeout (seconds) for the harness's own re-verification run of the
 # validation command.
-VALIDATION_TIMEOUT = 600
+VALIDATION_TIMEOUT = 3600
 VALIDATION_OUTPUT_TAIL_BYTES = 16_000
 # --- automatic PR + CI feedback loop (normal mode, after the commit) --------
 # How often the branch's CI runs are re-checked while waiting for the latest commit.
@@ -618,7 +618,7 @@ async def _run_validation(cwd: str, cmd: str) -> tuple[bool, str]:
     if not argv:
         return False, 'validation could not be run: validation command is empty'
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             *argv, cwd=cwd, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env=tools._scrubbed_env())
@@ -668,7 +668,7 @@ async def _validation_survey(
             debug_print(f'[diff] validation survey running: `{display}`')
         blocking = True
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_subprocess_exec(
                 *argv, cwd=cwd, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 env=tools._scrubbed_env())
@@ -2233,7 +2233,7 @@ async def _create_pr_and_wait_ci(
                 encoding='utf-8') as f:
             f.write(pr_body)
             body_path = f.name
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             'gh', 'pr', 'create', '--base', base_name, '--head', branch,
             '--title', pr_title, '--body-file', body_path, cwd=cwd,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)

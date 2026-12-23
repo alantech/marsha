@@ -58,7 +58,7 @@ from marsha.context import (
 from marsha.llm_client import get_client
 from marsha.log import debug_print, log
 from marsha.mappers import get_mapper
-from marsha.utils import JSON, run_subprocess, write_file_no_follow
+from marsha.utils import JSON, create_subprocess_exec, run_subprocess, write_file_no_follow
 
 # Safety cap on how many tool rounds one generation may spend issuing commands
 # before the stage falls back to its normal retry logic (the last, still-a-command
@@ -109,7 +109,7 @@ MAX_EMPTY_FINISH_BOUNCES = 2
 # Bounds for the implement-phase `run` tool (marsha diff): how long a single command may run
 # before it is treated as a (countable) tool failure, and how much output one command may produce
 # before it is refused (so a chatty build cannot buffer without bound into the model's context).
-RUN_TIMEOUT = 600
+RUN_TIMEOUT = 3600
 RUN_MAX_BYTES = 256_000
 # How much of a run result is returned to the model: when the output exceeds this, the head and
 # tail are kept (with a marker between) so the model sees both the setup and the result without a
@@ -1168,7 +1168,7 @@ async def _spawn_calc(payload: bytes, env: dict[str, str], timeout: int) -> tupl
     # The actual QuickJS subprocess: the bootstrap reads the JSON payload from stdin
     # (script + files) and writes the captured print() output to stdout. A hard timeout
     # (via run_subprocess) kills a runaway script.
-    proc = await asyncio.create_subprocess_exec(
+    proc = await create_subprocess_exec(
         sys.executable, '-c', _calc_bootstrap(),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     return await run_subprocess(proc, timeout, input=payload)
@@ -1211,7 +1211,7 @@ async def run_in_python(python: str, argv: list[str], timeout: int = 30) -> tupl
     (None, message) when it could not be run at all. The target backend uses
     this for its installed-environment introspection tools."""
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             python, *argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = await run_subprocess(proc, timeout)
     except Exception as e:
@@ -1287,7 +1287,7 @@ async def _git_object_size(obj: str, workdir: str) -> int | None:
     env = dict(os.environ)
     env['GIT_TERMINAL_PROMPT'] = '0'
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             'git', 'cat-file', '-s', obj, cwd=workdir, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         out, _err = await run_subprocess(proc, GIT_TIMEOUT)
@@ -1366,7 +1366,7 @@ async def git(args: list[str], ctx: ToolContext | None = None, page: int | None 
     env = dict(os.environ)
     env['GIT_TERMINAL_PROMPT'] = '0'  # never block on a credential prompt
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             'git', sub, *rest, cwd=workdir, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE)
@@ -2350,7 +2350,7 @@ async def edit_file_tool(args: list[str], ctx: ToolContext | None = None) -> str
             tmp.write(diff_text)
             tmp_path = tmp.name
         assert tmp_path is not None
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             'git', 'apply', '--', tmp_path,
             cwd=root,
             stdout=asyncio.subprocess.PIPE,
@@ -2591,7 +2591,7 @@ async def run_tool(args: list[str], ctx: ToolContext | None = None) -> str:
 
 async def _run_spawn(args: list[str], root: str) -> str:
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             *args, cwd=root, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env=_scrubbed_env())
@@ -3795,21 +3795,32 @@ def tool_instructions(ctx: ToolContext | None = None, *, interactive: bool = Fal
             completion_protocol = (
                 'When all work and todos are complete, provide a short summary and end with exactly '
                 '`$ finished` alone.')
+        output_only_clarification = (
+            ' Any stage instruction to output “only” a result describes the payload inside the '
+            'terminal command; it does not permit a commandless response or a result alongside '
+            'tool calls.' if ctx.completion_mode == 'submit' or submit_review else '')
+        valid_command = (
+            '$ run python -m pytest tests/test_non_python_backends.py::test_generated_rust_project_cli_and_http -q'
+            if 'run' in commands else '$ list-tree')
         protocol = (
-            'PROTOCOL: A response carries exactly one tool command: a single line that begins '
-            'with `$`, as the final line of the response with nothing after it (any trailing '
-            'text rejects the turn and no command runs). A fork batch is one such command: '
-            '`$ fork` with a JSON array of fork definitions in the literal block (3-5 '
-            'definitions; the forks work in parallel). A line that does not begin with `$` '
-            'is prose and is never executed, even if it looks like a command (if you copy a '
-            'command from a tool result, keep its leading `$`). Give at most one short '
-            'progress sentence before the command; do not add an ellipsis, a status glyph, '
-            'a period, or any other trailing text. Never batch a terminal command with a '
-            'tool command. '
-            + completion_protocol + '\n\n'
-            'Valid:\n'
-            'I fixed the argument parser and am rerunning its generated-project test.\n'
-            '$ run python -m pytest tests/test_non_python_backends.py::test_generated_rust_project_cli_and_http -q')
+            'PROTOCOL: Each response is one turn and carries exactly one tool command. Issue '
+            'that command now and stop; its result will be returned in the next user message. '
+            'Never write future commands or '
+            'the final result in the same turn. After each result, either issue one more tool '
+            'command or, in a separate response, send the terminal command alone. A tool command '
+            'is a single line that begins with `$`, as the final line of the response with '
+            'nothing after it (any trailing text rejects the turn and no command runs). A fork '
+            'batch is one such command: `$ fork` with a JSON array of fork definitions in the '
+            'literal block (3-5 definitions; the forks work in parallel). A line that does not '
+            'begin with `$` is prose and is never executed, even if it looks like a command (if '
+            'you copy a command from a tool result, keep its leading `$`). Give at most one '
+            'short progress sentence before the command; do not add an ellipsis, a status '
+            'glyph, a period, or any other trailing text. Never batch a terminal command with '
+            'a tool command. '
+            + completion_protocol + output_only_clarification + '\n\n'
+            'Valid tool turn (the result arrives next):\n'
+            'I am inspecting the repository before deciding on the change.\n'
+            + valid_command)
     lines = [
         'There is always a gap between your training cutoff and the current date — it may be days, months, or years. Always use the tools below to confirm anything that can change quickly, especially third-party dependencies: their APIs, versions, and behavior are exactly what these tools are for. You may trust your own knowledge for foundational, stable topics such as algorithms and language semantics. Exception: if the assignment names a specific algorithm the author may not know, confirm your understanding of it before relying on it, so that you and the author mean the same thing.',
         protocol,
@@ -3877,9 +3888,10 @@ _COMMAND_RE = re.compile(r'^\$\s+([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s+(.*))?$')
 _PAGE_COMMAND_RE = re.compile(
     r'^\$\s+PAGE=(\d+)\s+([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s+(.*))?$')
 # The `$` of a command glued to the end of a prose line ("I'll verify now. $ view-web-page
-# \"https://x\""): a whitespace- or backtick-preceded `$` followed by a space. The last such
-# occurrence starts the command; a `$` anywhere earlier in the response is not a command.
-_TRAILING_COMMAND_RE = re.compile(r'[\s`]\$\s')
+# \"https://x\""), including a Responses message boundary flattened to "behavior.$ git ...".
+# Whitespace, a backtick, or sentence punctuation may precede it; a following space still keeps
+# `$HOME` and prices out of the command grammar. The last such occurrence starts the command.
+_TRAILING_COMMAND_RE = re.compile(r'[\s`.!?]\$\s')
 
 
 def _merge_literal_block_lines(raw_lines: list[str]) -> list[str]:
@@ -4073,6 +4085,71 @@ def extract_pending_commands(text: Any) -> list[PendingCommand]:
         candidate = candidate[:-1]
     cmd = _parse_command_line(candidate)
     return [cmd] if cmd is not None else []
+
+
+def _commands_across_turn(text: str,
+                          trailing: list[PendingCommand]) -> list[PendingCommand]:
+    """Find every active command in a response, not just its trailing contiguous block.
+
+    The extractor intentionally implements backward-compatible trailing-command semantics. The
+    autonomous loop needs a stricter whole-turn check before dispatch: otherwise ``tool, prose,
+    submit`` can look like a standalone submit and run without the tool result, while a large
+    duplicated batch is diagnosed as only its final five commands. Literal payloads and fenced
+    examples remain data, including `$` lines inside them.
+    """
+    found: list[PendingCommand] = []
+    lines = text.splitlines()
+    fence_char: str | None = None
+    fence_length = 0
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        fence = re.match(r'^\s{0,3}(`{3,}|~{3,})', line)
+        if fence is not None:
+            marker = fence.group(1)
+            if fence_char is None:
+                fence_char, fence_length = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_length:
+                fence_char, fence_length = None, 0
+            i += 1
+            continue
+        if fence_char is not None:
+            i += 1
+            continue
+        stripped = line.strip()
+        anchored = (stripped.startswith('$')
+                    or (stripped.startswith('`$') and stripped.endswith('`')))
+        if not anchored:
+            i += 1
+            continue
+        command_text = stripped
+        open_at = stripped.find(LITERAL_BLOCK_OPEN)
+        if (open_at >= 0
+                and LITERAL_BLOCK_CLOSE not in stripped[
+                    open_at + len(LITERAL_BLOCK_OPEN):]):
+            block = [stripped]
+            i += 1
+            while i < len(lines):
+                block.append(lines[i])
+                if lines[i].strip() == LITERAL_BLOCK_CLOSE:
+                    break
+                i += 1
+            command_text = '\n'.join(block)
+        parsed = _parse_command_line(command_text)
+        if parsed is not None and not parsed.malformed:
+            found.append(parsed)
+        i += 1
+
+    if trailing:
+        # A final command recovered from prose (including "behavior.$ git ...") has no line-start
+        # anchor for the scan above. Ordinary trailing and literal-block commands are already in
+        # `found`; add only the glued fallback so it is neither lost nor double-counted.
+        last = trailing[-1]
+        last_line = next((line.strip() for line in reversed(lines) if line.strip()), '')
+        if ('\n' not in last.line and last_line
+                and not last_line.startswith(('$', '`$', LITERAL_BLOCK_CLOSE))):
+            found.append(last)
+    return found
 
 
 def _trailing_text_after_command(text: str) -> list[str]:
@@ -4790,6 +4867,12 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
             raise ToolFailureLimitExceeded(
                 f'{MAX_PROTOCOL_BOUNCES} consecutive invalid tool-protocol responses '
                 f'({last_protocol_issue})')
+        # Do not let the trailing-block extractor hide earlier active commands. In particular, a
+        # terminal preceded by a tool and prose is still a batch: no command may run before the
+        # model separates the turns and observes that tool's result.
+        whole_turn_cmds = _commands_across_turn(text, pending_cmds)
+        if whole_turn_cmds:
+            pending_cmds = whole_turn_cmds
         completion: str | None = None
         # This stage's terminal commands: the review session's submit-review/no-findings, or the
         # structured-output stage's submit. A terminal must be the only command in its response.
@@ -4805,12 +4888,18 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                 if review_submission_bounces > MAX_REVIEW_SUBMISSION_BOUNCES:
                     raise ToolFailureLimitExceeded(
                         'the model repeatedly batched a terminal command with other commands')
+                next_command = next(
+                    (c for c in pending_cmds if c.name not in terminal_names),
+                    pending_cmds[0])
+                next_line = next_command.line.strip().splitlines()[0]
                 messages.extend([
                     {'role': 'assistant', 'content': text},
                     {'role': 'user', 'content':
-                     f'PROTOCOL VIOLATION: `${submit_commands[0].name}` must be the only '
+                     f'PROTOCOL VIOLATION: `$ {submit_commands[0].name}` must be the only '
                      'command in a response. None of the commands in this batch were run. '
-                     'Finish all tool work first, then end with the terminal command alone.'},
+                     f'In your next response, re-issue only `{next_line}` and nothing else. '
+                     'After its result arrives, finish any remaining tool work, then end with '
+                     'the terminal command alone in a separate response.'},
                 ])
                 continue
             submitted = await execute_command(
@@ -4982,15 +5071,17 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
                     f'{MAX_PROTOCOL_BOUNCES})')
                 last_protocol_issue = (
                     'response held more than one command (one command per response)')
+                next_line = pending_cmds[0].line.strip().splitlines()[0]
                 feedback = (
-                    f'PROTOCOL VIOLATION: one command per response. Your response ended '
-                    f'with {len(pending_cmds)} command lines, and none of them ran. Issue '
-                    'the commands one at a time: send one now, wait for its result, then '
-                    'send the next. To read several files at once, pass every path to a '
-                    'single read-file or find-in-file command; to complete or reject '
-                    'several checklist rows at once, pass every id to one todo command; '
-                    'to fork the work in parallel, issue one `$ fork` command whose '
-                    'payload is a JSON array of fork definitions in the literal block.')
+                    f'PROTOCOL VIOLATION: one command per response. Your response contained '
+                    f'{len(pending_cmds)} active command lines, and none of them ran. In your '
+                    f'next response, re-issue only `{next_line}` and nothing else. After its '
+                    'result arrives, issue the next command in a separate response. To read '
+                    'several files at once, pass every path to a single read-file or '
+                    'find-in-file command; to complete or reject several checklist rows at '
+                    'once, pass every id to one todo command; to fork the work in parallel, '
+                    'issue one `$ fork` command whose payload is a JSON array of fork '
+                    'definitions in the literal block.')
                 messages.extend([
                     {'role': 'assistant', 'content': text},
                     {'role': 'user', 'content': feedback},

@@ -223,6 +223,41 @@ def test_codex_access_token_streams_and_omits_output_limit() -> None:
     record.assert_called_once_with('gpt-6-luna', 2, 1, cached_tokens=0)
 
 
+def test_responses_output_preserves_message_item_boundaries() -> None:
+    # SDK output_text flattens separate messages with no separator. Marsha must retain a newline
+    # so a prose item and a command item cannot become the invalid form `behavior.$ git ...`.
+    class FakeStream:
+        async def __aenter__(self) -> FakeStream:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get_final_response(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                output_text='Inspecting behavior.$ list-tree',
+                output=[
+                    SimpleNamespace(type='message', content=[
+                        SimpleNamespace(type='output_text', text='Inspecting behavior.')]),
+                    SimpleNamespace(type='message', content=[
+                        SimpleNamespace(type='output_text', text='$ list-tree')]),
+                ],
+                usage=SimpleNamespace(
+                    input_tokens=2, output_tokens=1, total_tokens=3,
+                    input_tokens_details=SimpleNamespace(cached_tokens=0)))
+
+    client = SimpleNamespace(
+        responses=SimpleNamespace(stream=lambda **_query: FakeStream()))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch.object(chatgpt, 'using_codex_access_token', return_value=True), \
+            patch.object(chatgpt, 'using_chatgpt_auth', return_value=False), \
+            patch('marsha.mappers.chatgpt.record_usage'):
+        result = asyncio.run(chatgpt.ChatGPTMapper(
+            system='system', model='gpt-6-luna').run('prompt'))
+
+    assert result == 'Inspecting behavior.\n$ list-tree'
+
+
 def test_claude_usage_is_attributed_to_context_fallback_model() -> None:
     class ContextOverflow(Exception):
         def __init__(self) -> None:

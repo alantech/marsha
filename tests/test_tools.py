@@ -194,6 +194,11 @@ def test_extract_trailing_command_glued_to_prose() -> None:
     assert paged is not None
     assert paged.name == 'git' and paged.page == 2
     assert paged.args == ['show', 'HEAD:src/x.py']
+    # Responses output items can be flattened without a newline; sentence punctuation before the
+    # dollar is enough to recover the command rather than bouncing an otherwise valid tool turn.
+    glued = tools.extract_pending_command('Inspecting behavior.$ git status')
+    assert glued is not None
+    assert glued.name == 'git' and glued.args == ['status']
 
 
 def test_extract_trailing_backtick_wrapped_command() -> None:
@@ -1050,11 +1055,16 @@ def test_tool_instructions_lists_phase_tools() -> None:
     assert 'Review requests are blocked' in implement
     assert 'short progress sentence' in implement
     assert 'carries exactly one tool command' in implement
+    assert 'result will be returned in the next user message' in implement
+    assert 'Never write future commands' in implement
     assert 'JSON array of fork definitions' in implement
     assert 'A line that does not begin with `$` is prose and is never executed' in implement
     submit = tools.tool_instructions(
         tools.ToolContext('review', completion_mode='submit'))
     assert '$ submit ⟪⟪⟪<result>⟫⟫⟫' in submit
+    assert '$ list-tree' in submit  # read-only phases get an available command in the example
+    assert '$ run python -m pytest' not in submit
+    assert 'describes the payload inside the terminal command' in submit
     assert '$ finished — signals' not in submit
     review_submission = tools.tool_instructions(
         tools.ToolContext('review', allow_review_submission=True))
@@ -1797,6 +1807,32 @@ def test_two_plain_commands_bounce_and_model_recovers() -> None:
     assert '[tool:list-tree]' in mapper.calls[2][-1]['content']
 
 
+def test_noncontiguous_commands_are_counted_across_the_whole_turn() -> None:
+    # A command hidden behind prose is still part of the batch. Neither it nor the trailing tool
+    # may run, and the feedback identifies the first command to re-issue on its own.
+    mapper = ScriptedMapper([
+        '$ list-tree\nstill inspecting\n$ list-tree',
+        '$ list-tree',
+        'The tree is inspected.\n$ finished',
+    ])
+    with patch.object(tools, 'execute_command', new=AsyncMock(return_value='TREE')) as execute:
+        result = asyncio.run(tools.run_with_tools(
+            mapper, 'Inspect the repository.', tools.ToolContext('gen')))
+
+    assert result == 'The tree is inspected.'
+    assert execute.await_count == 1
+    feedback = mapper.calls[1][-1]['content']
+    assert '2 active command lines' in feedback
+    assert 're-issue only `$ list-tree` and nothing else' in feedback
+
+
+def test_whole_turn_validation_counts_beyond_the_extractor_cap() -> None:
+    text = '\n'.join(['$ list-tree'] * 19)
+    trailing = tools.extract_pending_commands(text)
+    assert len(trailing) == tools.MAX_COMMANDS_PER_TURN
+    assert len(tools._commands_across_turn(text, trailing)) == 19
+
+
 def test_repeated_multi_command_batches_raise_tool_failure_limit() -> None:
     # A model that keeps issuing multi-command responses is bounced the allowed number of
     # times, then the stage fails: the repeated violation is a protocol death, not a loop.
@@ -2060,6 +2096,23 @@ def test_submit_review_requires_evidence_and_can_be_resubmitted(tmp_path: Any) -
     assert len(ctx.evidence) == 1
     assert len(mapper.calls) == 3
     assert 'submit again' in mapper.calls[1][-1]['content']
+
+
+def test_submit_cannot_hide_an_earlier_tool_behind_prose() -> None:
+    payload = 'NO OBJECTIONS'
+    submit = f'$ submit {tools.LITERAL_BLOCK_OPEN}\n{payload}\n{tools.LITERAL_BLOCK_CLOSE}'
+    mapper = ScriptedMapper(['$ list-tree\nstill inspecting\n' + submit, submit])
+    ctx = tools.ToolContext('review', completion_mode='submit')
+
+    result = asyncio.run(tools.run_with_tools(mapper, 'Inspect then report.', ctx))
+
+    assert result == payload
+    assert len(mapper.calls) == 2
+    feedback = mapper.calls[1][-1]['content']
+    assert '`$ submit` must be the only command' in feedback
+    assert '$submit' not in feedback
+    assert 're-issue only `$ list-tree` and nothing else' in feedback
+    assert '[tool:list-tree]' not in feedback
 
 
 def test_submit_review_cannot_be_batched_with_other_tools() -> None:

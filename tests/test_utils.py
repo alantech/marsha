@@ -2,10 +2,13 @@
 
 import asyncio
 import os
+import signal
 import sys
 from typing import Any
 
-from marsha.utils import run_subprocess, write_file_no_follow
+import pytest
+
+from marsha.utils import create_subprocess_exec, run_subprocess, write_file_no_follow
 
 
 def test_run_subprocess_timeout_kills_and_reaps() -> None:
@@ -24,6 +27,37 @@ def test_run_subprocess_timeout_kills_and_reaps() -> None:
     kind, returncode = asyncio.run(scenario())
     assert kind == 'timeout'
     assert returncode is not None  # reaped: returncode is set, not a lingering zombie
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process-group regression test')
+def test_run_subprocess_timeout_kills_descendants(tmp_path: Any) -> None:
+    # Reproduce the npm -> turbo -> Jest failure shape: the direct child exits on timeout, but its
+    # background descendant would survive and do work during the next command if only the leader
+    # were killed. The marker is a side effect we can check without racing process reaping.
+    async def scenario() -> tuple[int | None, bool]:
+        marker = tmp_path / 'orphan-ran'
+        proc = await create_subprocess_exec(
+            'sh', '-c', '(sleep 0.2; printf survived > "$1") & wait',
+            'sh', str(marker), stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT)
+        try:
+            try:
+                await run_subprocess(proc, timeout=0.05)
+            except Exception:
+                pass
+            await asyncio.sleep(0.4)
+            return proc.returncode, marker.exists()
+        finally:
+            # Also clean up when this is run against the old leader-only cleanup: the background
+            # descendant deliberately belongs to the new session's process group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    returncode, orphan_ran = asyncio.run(scenario())
+    assert returncode is not None
+    assert not orphan_ran
 
 
 def test_run_subprocess_returns_streams() -> None:

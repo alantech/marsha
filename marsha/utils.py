@@ -5,8 +5,11 @@ from asyncio.subprocess import Process
 from collections.abc import Callable
 import os
 import shutil
+import signal
+import subprocess
 import sys
-from typing import cast
+from typing import Any, cast
+import weakref
 
 
 # A JSON-serializable value: the shape of data that crosses an untyped boundary — a
@@ -179,6 +182,37 @@ def get_filename_from_path(path: str) -> str:
     return os.path.splitext(os.path.basename(path))[0]
 
 
+# Processes launched through create_subprocess_exec own a process group (or a Windows process
+# tree). Keeping that bit out-of-band lets _kill_and_reap kill the group even after its leader has
+# exited but a descendant is still holding the output pipes open. A WeakSet avoids retaining
+# completed Process objects; callers that create a Process directly retain the old, safer behavior
+# of killing only that process rather than risking a signal to Marsha's own process group.
+_managed_processes: weakref.WeakSet[Process] = weakref.WeakSet()
+
+
+async def create_subprocess_exec(*args: Any, **kwargs: Any) -> Process:
+    """Create a process whose whole tree can be cleaned up by run_subprocess.
+
+    Test/build launchers such as npm, turbo, and Jest form deep process trees. Killing only the
+    launcher on timeout orphans the resource-heavy descendants, so a later retry can overlap the
+    old run. On POSIX each managed child leads a new session/process group; on Windows taskkill's
+    /T flag identifies its tree instead.
+    """
+    if os.name == 'posix':
+        kwargs.setdefault('start_new_session', True)
+    elif os.name == 'nt':
+        kwargs['creationflags'] = (
+            kwargs.get('creationflags', 0)
+            | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP'))
+    stream = await asyncio.create_subprocess_exec(*args, **kwargs)
+    try:
+        _managed_processes.add(stream)
+    except TypeError:
+        # Test doubles need not be weak-referenceable; real asyncio Processes are.
+        pass
+    return stream
+
+
 async def run_subprocess(stream: Process, timeout: float = 60.0,
                          input: bytes | None = None,
                          max_bytes: int | None = None,
@@ -271,15 +305,37 @@ async def run_subprocess(stream: Process, timeout: float = 60.0,
 
 
 async def _kill_and_reap(stream: Process) -> None:
-    """Kill a child that is no longer wanted and reap it so it does not linger as a zombie
-    (or leak its transports); a follow-up failure (already gone) is ignored. The kill is
-    synchronous, so it runs even when a cancellation makes the reap await fail — in that
-    case the transport's own exit handling reaps the already-dead child."""
+    """Kill an unwanted process tree and reap its leader.
+
+    A managed POSIX child is its process-group leader, so killpg also reaches grandchildren that
+    would otherwise survive the launcher and keep both their resources and our pipes open. The
+    group id remains valid after the leader exits while any group member survives. Windows uses
+    taskkill's tree mode for the same contract. Directly-created Processes fall back to kill():
+    their group may include Marsha itself and must never be signalled.
+    """
     try:
-        stream.kill()
-    except OSError:
-        # Ignore 'no such process' error
-        pass
+        managed = stream in _managed_processes
+    except TypeError:
+        managed = False
+    try:
+        if managed and os.name == 'posix':
+            os.killpg(stream.pid, signal.SIGKILL)
+        elif managed and os.name == 'nt':
+            # This short-lived system command is synchronous deliberately: it must finish even
+            # when the caller is already handling cancellation, before we reap the leader.
+            subprocess.run(
+                ['taskkill', '/F', '/T', '/PID', str(stream.pid)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=10, check=False)
+        else:
+            stream.kill()
+    except (OSError, subprocess.SubprocessError):
+        # The leader (and possibly its whole tree) is already gone. Best-effort direct kill also
+        # covers a failure to start taskkill on Windows.
+        try:
+            stream.kill()
+        except OSError:
+            pass
     try:
         await stream.wait()
     except BaseException:
