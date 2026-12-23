@@ -4145,7 +4145,8 @@ def _commands_across_turn(text: str,
         # anchor for the scan above. Ordinary trailing and literal-block commands are already in
         # `found`; add only the glued fallback so it is neither lost nor double-counted.
         last = trailing[-1]
-        last_line = next((line.strip() for line in reversed(lines) if line.strip()), '')
+        last_line = next((line.strip()
+                          for line in reversed(lines) if line.strip()), '')
         if ('\n' not in last.line and last_line
                 and not last_line.startswith(('$', '`$', LITERAL_BLOCK_CLOSE))):
             found.append(last)
