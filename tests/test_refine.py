@@ -76,8 +76,10 @@ class _ScriptedMapper:
     def __init__(self, responses: list[str]) -> None:
         self.responses = responses
         self.i = 0
+        self.calls: list[list[dict[str, str]]] = []
 
     async def run(self, messages: Any) -> str:
+        self.calls.append([dict(message) for message in messages])
         i = self.i
         self.i += 1
         if i < len(self.responses):
@@ -2240,6 +2242,112 @@ def test_run_refine_chat_lock_marker_in_prose_is_not_a_lock() -> None:
             read_line=read_line))
     assert res.status == 'locked'
     assert res.payload == {'spec': _mrsh_spec('the spec')}
+
+
+def test_run_refine_chat_rejects_repeated_tool_batch() -> None:
+    # Interactive refine has the same one-command turn boundary as the other personas: a repeated
+    # batch is corrected without running any of its commands, rather than executed sequentially.
+    mapper = _scripted_mapper([
+        'Inspecting.\n$ git grep one\n$ git grep two\n\nWhich route should we use?',
+        'What should happen next?',
+    ])
+    with patch.object(refine, 'get_mapper', new=lambda *a, **k: mapper), \
+            patch.object(tools, 'execute_command', new=AsyncMock(return_value='RESULT')) as execute:
+        result = asyncio.run(refine.run_refine_chat(
+            kind='linear', spec_text='SPEC', ambiguities=['a'], errors=[],
+            current_repo='acme/widget', in_repo=True, cwd='/', model=None,
+            max_turns=1, read_line=lambda: 'x'))
+
+    assert result.status == 'timeout'
+    assert execute.await_count == 0
+    feedback = mapper.calls[1][-1]['content']
+    assert '2 command lines, and none of them ran' in feedback
+    assert 're-issue only `$ git grep one` on its own final line' in feedback
+
+
+@pytest.mark.parametrize('bad_turn', [
+    'Inspecting.\n$ git grep needle\n\nThe search has been issued.',
+    'Inspecting. $ git grep needle\n\nThe search has been issued.',
+])
+def test_run_refine_chat_rejects_command_followed_by_prose(bad_turn: str) -> None:
+    # A command followed by commentary is not a user-facing answer. It must be corrected rather
+    # than shown to the person as though the search had run, including the Responses-glued form.
+    mapper = _scripted_mapper([bad_turn, 'What should happen next?'])
+    with patch.object(refine, 'get_mapper', new=lambda *a, **k: mapper), \
+            patch.object(tools, 'execute_command', new=AsyncMock(return_value='RESULT')) as execute:
+        result = asyncio.run(refine.run_refine_chat(
+            kind='linear', spec_text='SPEC', ambiguities=['a'], errors=[],
+            current_repo='acme/widget', in_repo=True, cwd='/', model=None,
+            max_turns=1, read_line=lambda: 'x'))
+
+    assert result.status == 'timeout'
+    assert execute.await_count == 0
+    feedback = mapper.calls[1][-1]['content']
+    assert 'Your command was followed by prose, so nothing ran' in feedback
+    assert 'Do not include a question, answer, status update' in feedback
+
+
+def test_run_refine_chat_executes_one_standalone_command_once() -> None:
+    # The valid counterpart: one command on its own final line runs once, and its result comes
+    # back before the assistant's user-facing question.
+    mapper = _scripted_mapper([
+        'Inspecting.\n$ git grep needle',
+        'What should happen next?',
+    ])
+    with patch.object(refine, 'get_mapper', new=lambda *a, **k: mapper), \
+            patch.object(tools, 'execute_command', new=AsyncMock(return_value='RESULT')) as execute:
+        result = asyncio.run(refine.run_refine_chat(
+            kind='linear', spec_text='SPEC', ambiguities=['a'], errors=[],
+            current_repo='acme/widget', in_repo=True, cwd='/', model=None,
+            max_turns=1, read_line=lambda: 'x'))
+
+    assert result.status == 'timeout'
+    assert execute.await_count == 1
+    await_args = execute.await_args
+    assert await_args is not None
+    assert await_args.args[1:] == ('git', ['grep', 'needle'])
+    tool_result = mapper.calls[1][-1]['content']
+    assert '[tool:git]' in tool_result and 'RESULT' in tool_result
+    assert 'issue exactly one `$` command on its own final line' in tool_result
+
+
+@pytest.mark.parametrize('bad_turn', [
+    'I’m checking the admin member panel and pause metadata handling before deciding.',
+    ('The supplied requirements appear to settle the behavior. I’m checking whether the '
+     'existing response already supplies the required IDs.'),
+])
+def test_run_refine_chat_rejects_progress_without_a_tool(bad_turn: str) -> None:
+    # A progress-only response is not a user query: the assistant must issue its intended tool
+    # command instead of asking the person to wait while no work is actually running.
+    mapper = _scripted_mapper([bad_turn, 'Which route should we use?'])
+    with patch.object(refine, 'get_mapper', new=lambda *a, **k: mapper), \
+            patch.object(tools, 'execute_command', new=AsyncMock(return_value='RESULT')) as execute:
+        result = asyncio.run(refine.run_refine_chat(
+            kind='linear', spec_text='SPEC', ambiguities=['a'], errors=[],
+            current_repo='acme/widget', in_repo=True, cwd='/', model=None,
+            max_turns=1, read_line=lambda: 'x'))
+
+    assert result.status == 'timeout'
+    assert execute.await_count == 0
+    feedback = mapper.calls[1][-1]['content']
+    assert 'progress or planning update, but no tool command was issued' in feedback
+    assert 're-issue the command that does it now' in feedback
+    assert 'Do not ask the user to wait' in feedback
+
+
+def test_run_refine_chat_options_without_command_are_a_user_query() -> None:
+    # A direct request for the user's decision need not end with '?': options are a valid
+    # user-facing turn and must not be mistaken for a missing command.
+    mapper = _scripted_mapper([
+        'Please choose one:\n1. Use the admin match page.\n2. Use the member-facing page.'])
+    with patch.object(refine, 'get_mapper', new=lambda *a, **k: mapper):
+        result = asyncio.run(refine.run_refine_chat(
+            kind='linear', spec_text='SPEC', ambiguities=['a'], errors=[],
+            current_repo='acme/widget', in_repo=True, cwd='/', model=None,
+            max_turns=2, read_line=lambda: '!bail'))
+
+    assert result.status == 'bail'
+    assert len(mapper.calls) == 1
 
 
 def test_run_refine_chat_tool_cap_notes_unprocessed_result(capsys: Any) -> None:

@@ -1073,6 +1073,17 @@ def test_tool_instructions_lists_phase_tools() -> None:
     assert 'Do not use `$ finished`' in review_submission
     assert '$ submit-review' not in tools.tool_instructions(
         tools.ToolContext('refine', allow_review_submission=True), interactive=True)
+    interactive = tools.tool_instructions(
+        tools.ToolContext('refine'), interactive=True)
+    assert 'Every response must do exactly one of three things' in interactive
+    assert 'directly query the user for information or a decision' in interactive
+    assert 'Each tool-using response is one turn and carries exactly one tool command' in interactive
+    assert 'own line beginning with `$`, as the final line' in interactive
+    assert 'result will be returned in the next user message' in interactive
+    assert 'Never write future commands, repeated commands' in interactive
+    assert 'Never send a progress-only or planning-only message' in interactive
+    assert 'Do not glue the command to prose' in interactive
+    assert 'Valid tool turn:\nI am checking the existing routes' in interactive
 
 
 def test_truncate_and_untrusted_block() -> None:
