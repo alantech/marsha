@@ -967,6 +967,61 @@ async def _maybe_compact_chat(messages: list[dict[str, str]], mapper: Any,
     return [{'role': 'user', 'content': content}]
 
 
+_PROGRESS_ONLY_RE = re.compile(
+    r"\bi(?:['’]m| am|['’]ll| will)\s+"
+    r"(?:(?:now|first|next|also)\s+)?"
+    r"(?:(?:going|need|have)\s+to\s+)?"
+    r"(?:check(?:ing)?|inspect(?:ing)?|look(?:ing)?|search(?:ing)?|"
+    r"review(?:ing)?|verify(?:ing)?|examin(?:e|ing)|investigat(?:e|ing)|"
+    r"determin(?:e|ing))\b",
+    re.IGNORECASE)
+
+
+def _progress_only_response(text: str) -> bool:
+    """A first-person inspection plan that stops without its command (or a user query)."""
+    stripped = text.rstrip()
+    if not stripped or stripped.endswith('?'):
+        return False
+    lines = text.split('\n')
+    if any(line.rstrip() in ('[[DESIGN:LOCKED]]', '[[DESIGN:BAIL]]') for line in lines):
+        return False
+    return _PROGRESS_ONLY_RE.search(stripped) is not None
+
+
+def _interactive_tool_protocol_error(
+        text: str, commands: dict[str, tools.ToolCommand],
+        pending: list[tools.PendingCommand]) -> str | None:
+    """Reject an interactive tool turn that cannot have an unambiguous single result.
+
+    Unlike the autonomous tool loop, refine may also return ordinary user-facing prose. That
+    makes it especially important not to treat a batch followed by a question as a plain chat
+    turn: every command in the batch would otherwise be skipped, or every trailing command would
+    run at once. Return feedback for the model, never executing any part of an invalid batch.
+    """
+    whole_turn = tools._commands_across_turn(text, pending)
+    if len(whole_turn) > 1:
+        next_line = whole_turn[0].line.strip().splitlines()[0]
+        return (
+            f'PROTOCOL VIOLATION: one tool command per response. Your response contained '
+            f'{len(whole_turn)} command lines, and none of them ran. In your next response, '
+            f're-issue only `{next_line}` on its own final line, with nothing after it. Wait '
+            'for its result before issuing another command or speaking to the user.')
+    if not pending and (whole_turn or tools._has_active_command_line(text, commands)):
+        return (
+            'PROTOCOL VIOLATION: a tool command must be on its own final line with nothing '
+            'after it. Your command was followed by prose, so nothing ran. Re-issue only that '
+            'command on its own final line. Do not include a question, answer, status update, '
+            'or any other text after it; wait for the tool result first.')
+    if not pending and not whole_turn and _progress_only_response(text):
+        return (
+            'PROTOCOL VIOLATION: that was a progress or planning update, but no tool command '
+            'was issued. A response must either end with exactly one `$` command on its own '
+            'final line, directly query the user, or emit the requested lock/bail signal. If '
+            'you intend to inspect or verify something, re-issue the command that does it now. '
+            'Do not ask the user to wait for a status update.')
+    return None
+
+
 async def run_refine_chat(*, kind: str, spec_text: str, ambiguities: list[str],
                           errors: list[str], current_repo: str, in_repo: bool, cwd: str,
                           model: str | None, max_turns: int,
@@ -1030,6 +1085,17 @@ async def run_refine_chat(*, kind: str, spec_text: str, ambiguities: list[str],
                                                      spec_text, debug=debug)
                 text = await mapper.run(messages)
                 pending_cmds = tools.extract_pending_commands(text)
+                protocol_error = _interactive_tool_protocol_error(
+                    text, commands, pending_cmds)
+                if protocol_error is not None:
+                    if debug:
+                        print('[refine] invalid interactive tool protocol')
+                    log('refine: invalid interactive tool protocol')
+                    messages.extend([
+                        {'role': 'assistant', 'content': text},
+                        {'role': 'user', 'content': protocol_error},
+                    ])
+                    continue
                 if not pending_cmds:
                     break
                 blocks: list[str] = []
@@ -1044,10 +1110,11 @@ async def run_refine_chat(*, kind: str, spec_text: str, ambiguities: list[str],
                     blocks.append(tools.wrap_untrusted(pc.name, result))
                 if blocks:
                     block = '\n\n'.join(blocks) + (
-                        '\n\nIf you still need information, end your next response '
-                        'with another `$` command line. When you are done gathering '
-                        'information, speak to the user directly (do not include a '
-                        '`$` line).')
+                        '\n\nIf you still need information, issue exactly one `$` command '
+                        'on its own final line, with nothing after it, and wait for its '
+                        'result. Do not send a progress-only update. When you are done '
+                        'gathering information, directly query the user or emit the lock/bail '
+                        'signal in a separate response (do not include a `$` line).')
                     messages.extend([
                         {'role': 'assistant', 'content': text},
                         {'role': 'user', 'content': block},

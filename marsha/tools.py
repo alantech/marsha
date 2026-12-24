@@ -3756,9 +3756,9 @@ def tool_instructions(ctx: ToolContext | None = None, *, interactive: bool = Fal
     reminder, routing guidance, the guardrail for untrusted tool output, and the
     list of commands available in this phase.
 
-    When `interactive` is True (the refine Q&A flow) the model may also speak
-    to the user without a trailing `$` line: it only ends with `$` commands
-    when it wants to run a tool. When False, the stage ALWAYS ends with a
+    When `interactive` is True (the refine Q&A flow) a response without a `$` line
+    must directly query the user or carry the lock/bail signal; planning and
+    progress narration are not terminal responses. When False, the stage ALWAYS ends with a
     terminal command: `$ finished` (the implementor), `$ submit-review` /
     `$ no-findings` (a code-review session), or `$ submit` (a structured-
     output stage, whose payload the caller validates)."""
@@ -3766,15 +3766,27 @@ def tool_instructions(ctx: ToolContext | None = None, *, interactive: bool = Fal
     commands = build_commands(ctx)
     submit_review = review_submission_enabled(ctx)
     if interactive:
+        valid_command = ('$ git grep -n "match_id" -- apps'
+                         if 'git' in commands else '$ list-tree')
         protocol = (
-            'PROTOCOL: You may end a response with one line beginning with `$` to run a '
-            'tool; its output is returned in the next message. A `$` anywhere earlier in '
-            'your response is not a command and will not run. When you want to speak to '
-            'the user — ask questions, present options, or signal lock/bail — do NOT '
-            'include a `$` line; just write your message. Issue a command only when you '
-            'genuinely need information you do not already have; to inspect several files '
-            'at once, pass all of their paths to a single read-file or find-in-file '
-            'command.'
+            'PROTOCOL: Every response must do exactly one of three things: issue one tool '
+            'command, directly query the user for information or a decision, or emit the '
+            'requested lock/bail signal. Each tool-using response is one turn and carries '
+            'exactly one tool command. Put that command on its own line beginning with `$`, '
+            'as the final line of the response with nothing after it. Stop after issuing it; '
+            'its result will be returned in the next user message. Never write future '
+            'commands, repeated commands, or a user-facing question or answer in that same '
+            'response. Do not glue the command to prose: give at most one short progress '
+            'sentence on the preceding line, then put the `$` command on its own line. Never '
+            'send a progress-only or planning-only message such as “I am checking…” and stop: '
+            'if you intend to inspect or verify something, end the response with the command '
+            'that does it. A user-facing response is only for questions, options, or a decision '
+            'the user must make; otherwise continue tool work or lock/bail. When you speak to '
+            'the user, do NOT include a `$` line. To inspect several files at once, pass all '
+            'of their paths to a single read-file or find-in-file command.\n\n'
+            'Valid tool turn:\n'
+            'I am checking the existing routes before asking about the destination.\n'
+            + valid_command
         )
     else:
         if submit_review:
@@ -4240,12 +4252,16 @@ def _has_active_command_line(text: str, commands: dict[str, ToolCommand]) -> boo
             elif marker[0] == fence_char and len(marker) >= fence_length:
                 fence_char, fence_length = None, 0
             continue
-        if fence_char is not None or not line.lstrip().startswith('$'):
+        if fence_char is not None:
             continue
-        parsed = _parse_command_line(line.strip())
-        if (parsed is not None and not parsed.malformed
-                and (parsed.name in commands or parsed.name == 'finished')):
-            return True
+        stripped = line.strip()
+        candidates = [stripped] if stripped.startswith('$') else [
+            stripped[m.start() + 1:] for m in _TRAILING_COMMAND_RE.finditer(stripped)]
+        for candidate in candidates:
+            parsed = _parse_command_line(candidate)
+            if (parsed is not None and not parsed.malformed
+                    and (parsed.name in commands or parsed.name == 'finished')):
+                return True
     return False
 
 
