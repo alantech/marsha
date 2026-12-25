@@ -395,11 +395,11 @@ class ToolContext:
     # Persistent implementation checklist. Review and validation findings are inserted by the
     # harness and keyed so later clean reviews can close them or re-open them if they recur.
     todo_items: list[TodoItem] = dataclasses.field(default_factory=list)
-    # Durable record of implementor rejections of review findings: finding ID ("Name-Label")
-    # to rejection reason. A rejected item counts as complete, so a successful `$ finished`
-    # clears it from `todo_items`; the log survives that clear, which is what lets the review
-    # loop attribute each rejection to the cycle that made it and keep it visible to the
-    # reviewers (and the adjudicator) on later passes.
+    # Durable record of implementor rejections of review/validation findings: finding ID
+    # ("Name-Label") to rejection reason. A rejected item counts as complete, so a successful
+    # `$ finished` clears it from `todo_items`; the log survives that clear, which is what lets
+    # the review loop attribute each rejection to the cycle that made it and keep it visible to
+    # the reviewers (and the adjudicator) on later passes.
     rejection_log: dict[str, str] = dataclasses.field(default_factory=dict)
     # A successful implementor `$ finished` clears completed checklist rows to keep later
     # checkpoints compact; this records that the just-cleared non-empty list passed the gate.
@@ -2681,7 +2681,7 @@ def add_todo_item(ctx: ToolContext, text: str, *, source: str = 'implementor',
     item = TodoItem(
         id=max((existing.id for existing in ctx.todo_items), default=0) + 1,
         text=clean, source=source, key=key)
-    if source == 'review' and key is not None and key in ctx.rejection_log:
+    if source in {'review', 'validation'} and key is not None and key in ctx.rejection_log:
         # The item was cleared by a `$ finished` after the implementor rejected it: restore
         # the prior rejection so the re-opened finding shows the reason the implementor must
         # fix or re-reject with a new reason (the state an un-cleared reopen already carries).
@@ -2712,7 +2712,7 @@ def reject_todo_item(ctx: ToolContext, item_id: int, reason: str) -> TodoItem:
     item.rejected = True
     item.rejection_reason = clean
     item.completed = True
-    if item.key is not None and item.source == 'review':
+    if item.key is not None and item.source in {'review', 'validation'}:
         # The item itself is cleared by the next `$ finished` (rejected items count as
         # complete); the log is the durable record the review loop reads afterwards.
         ctx.rejection_log[item.key] = clean

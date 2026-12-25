@@ -30,6 +30,7 @@ import tempfile
 import time
 from collections.abc import Awaitable
 from collections import Counter
+from dataclasses import replace
 from typing import Any, Callable, cast
 
 from marsha import backends, diff_resume, tools
@@ -987,8 +988,8 @@ async def _consolidate_panel_findings(
 
 def _mandated_findings_block(findings: list[Finding]) -> str:
     # Findings the spec-authority adjudicator ruled the implementor MUST fix (the implementor
-    # rejected one, the panel re-raised it, and the adjudicator upheld the spec over the
-    # rejection). Shown separately from ordinary findings: these are binding, not suggestions.
+    # rejected one, it was raised again, and the adjudicator upheld the spec over the rejection).
+    # Shown separately from ordinary findings: these are binding, not suggestions.
     lines: list[str] = []
     for f in findings:
         location = f' {f["location"]}' if f['location'] else ''
@@ -996,8 +997,8 @@ def _mandated_findings_block(findings: list[Finding]) -> str:
             f"- [{f['name']}-{f['label']}] {f['severity']}{location} - {f['desc'].strip()}")
     lines.append(
         'The review adjudicator has ruled, against the locked specification, that the implementor '
-        'MUST fix the findings above (the implementor rejected one and the panel re-raised it, and '
-        'the adjudicator upheld the spec over the rejection). Fix them; do not reject them. A '
+        'MUST fix the findings above (the implementor rejected one, it was raised again, and the '
+        'adjudicator upheld the spec over the rejection). Fix them; do not reject them. A '
         'mandated finding that is rejected again is not re-adjudicated — it stays open until it '
         'is fixed.')
     return '\n'.join(lines)
@@ -1017,10 +1018,9 @@ def _cycle_fix_request(findings: list[Finding], checks: list[ValidationCheck],
     if ordinary:
         request = _address_findings_request(ordinary, base_name, safe=safe)
     elif mandated:
-        request = ('All of this cycle\'s review findings are mandated by the review '
-                   'adjudicator (below): the implementor rejected one, the panel re-raised '
-                   'it, and the locked spec requires the fix. Fix them; do not reject '
-                   'them.')
+        request = ('All of this cycle\'s findings are mandated by the review '
+                   'adjudicator (below): the implementor rejected one, it was raised '
+                   'again, and the locked spec requires the fix. Fix them; do not reject them.')
     else:
         request = _address_findings_request(findings, base_name, safe=safe)
     parts = [
@@ -1504,6 +1504,13 @@ async def _run_review_loop(
     # mandated one stays binding (and stays open if re-rejected, to the cycle cap), a closed
     # one stays closed.
     adjudicated: list[tuple[Finding, str]] = []
+    # Validation failures are repaired before the panel runs, so their rejections need a parallel
+    # history and adjudication path. Without these, a rejected failure simply reopens until the
+    # bounded repair loop ends, without any reviewer or spec authority seeing the disagreement.
+    validation_history: list[tuple[list[Finding], dict[str, str]]] = []
+    # (finding, verdict, reason). A CLOSE applies only to the same validator output: new output
+    # may describe a different defect under the same command and must be judged on its own.
+    validation_adjudicated: list[tuple[Finding, str, str]] = []
     # The past review cycles, for each re-reviewing reviewer: (that cycle's panel findings, the
     # implementor's rejections recorded while repairing it, keyed by finding ID). Kept in full,
     # not trimmed: the adjudication trigger must match a rejection from ANY past cycle (a
@@ -1514,6 +1521,70 @@ async def _run_review_loop(
     resolved_ids: set[str] = set()
     if implementor_history is None:
         implementor_history = []
+
+    def record_validation_rejections(
+            failures: list[Finding], rejected_before: dict[str, str]) -> None:
+        failure_ids = {finding_id(finding) for finding in failures}
+        rejections = {
+            key: reason for key, reason in impl_ctx.rejection_log.items()
+            if key in failure_ids and rejected_before.get(key) != reason}
+        if rejections:
+            validation_history.append((list(failures), rejections))
+
+    async def reconcile_validation_failures(
+            checks: list[ValidationCheck]) -> tuple[list[Finding], list[Finding]]:
+        """Adjudicate a validation failure raised again after an implementor rejection.
+
+        CLOSE makes only rejected non-primary validator output advisory. MANDATE remains blocking
+        and is returned separately so the repair request presents it as binding, not rejectable.
+        """
+        failures = _validation_findings(checks)
+        check_index_by_id = {
+            finding_id(finding): index
+            for index, check in enumerate(checks)
+            for finding in _validation_findings([check])}
+        mandated: list[Finding] = []
+        for finding in failures:
+            stored = next(((verdict, reason)
+                           for previous, verdict, reason in reversed(validation_adjudicated)
+                           if _same_concern(finding, previous)
+                           and (verdict == 'mandate'
+                                or previous.get('support', '') == finding.get('support', ''))),
+                          None)
+            if stored is None:
+                prior = _prior_rejection(validation_history, finding)
+                if prior is None:
+                    continue
+                original, rejection_reason = prior
+                verdict, adj_reason = await adjudicate_rejected_finding(
+                    spec_text, original, rejection_reason, finding, model,
+                    spec_decisions=list(impl_ctx.spec_decisions))
+                validation_adjudicated.append((finding, verdict, adj_reason))
+            else:
+                verdict, adj_reason = stored
+            key = finding_id(finding)
+            if verdict == 'close':
+                index = check_index_by_id[key]
+                check = checks[index]
+                if check.command == validation_cmd:
+                    # The primary suite is never advisory, including in validation-only mode.
+                    # Keep a rejected primary failure blocking even if the adjudicator closes it.
+                    log(f'diff: spec adjudication cannot close primary validation {key}; '
+                        'keeping it blocking')
+                    continue
+                checks[index] = replace(
+                    check, blocking=False,
+                    output=check.output
+                    + ('\nSpec adjudication upheld the implementor rejection; '
+                       f'this failure is advisory: {adj_reason}'))
+                log(f'diff: spec adjudication closed rejected validation finding {key}: '
+                    f'{adj_reason}')
+            else:
+                if stored is None:
+                    log(f'diff: spec adjudication mandated a fix for validation finding {key}: '
+                        f'{adj_reason}')
+                mandated.append(finding)
+        return _validation_findings(checks), mandated
 
     async def run_validation_cycle() -> list[ValidationCheck]:
         if baseline_checks is None:
@@ -1556,20 +1627,23 @@ async def _run_review_loop(
             # A failed validator is itself a pending task, so repair it before asking reviewers
             # for another pass. This keeps the checklist and the review gate in sync.
             checks = await run_validation_cycle()
-            failures = _validation_findings(checks)
+            failures, mandated_validation = await reconcile_validation_failures(checks)
             _sync_validation_todos(impl_ctx, failures)
             if failures:
                 if validation_passes >= MAX_VALIDATION_FIX_PASSES:
                     return False, checks, failures
                 validation_passes += 1
+                rejected_before = dict(impl_ctx.rejection_log)
                 await _run_implementor(
                     impl_ctx,
                     _cycle_fix_request(
                         failures, checks, base_name, safe, cycle,
-                        todo_items=tools.format_todo_list(impl_ctx)),
+                        todo_items=tools.format_todo_list(impl_ctx),
+                        mandated=mandated_validation),
                     effective_impl_model, max_failures, debug,
                     history=implementor_history,
                     reasoning_effort=effective_impl_reasoning)
+                record_validation_rejections(failures, rejected_before)
                 if not tools.todo_list_ready(impl_ctx):
                     return False, checks, _todo_findings(impl_ctx)
                 continue
@@ -1582,7 +1656,7 @@ async def _run_review_loop(
             return False, todo_findings, []
         for attempt in range(MAX_VALIDATION_FIX_PASSES + 1):
             checks = await run_validation_cycle()
-            failures = _validation_findings(checks)
+            failures, mandated_validation = await reconcile_validation_failures(checks)
             _sync_validation_todos(impl_ctx, failures)
             if not failures:
                 if tools.todo_list_ready(impl_ctx):
@@ -1593,15 +1667,18 @@ async def _run_review_loop(
                 return False, todo_findings, checks
             if attempt == MAX_VALIDATION_FIX_PASSES:
                 return False, failures, checks
+            rejected_before = dict(impl_ctx.rejection_log)
             try:
                 await _run_implementor(
                     impl_ctx,
                     _cycle_fix_request(
                         failures, checks, base_name, safe, attempt + 1,
-                        todo_items=tools.format_todo_list(impl_ctx)),
+                        todo_items=tools.format_todo_list(impl_ctx),
+                        mandated=mandated_validation),
                     effective_impl_model, max_failures, debug,
                     history=implementor_history,
                     reasoning_effort=effective_impl_reasoning)
+                record_validation_rejections(failures, rejected_before)
             except tools.ToolFailureLimitExceeded:
                 raise
             except KeyboardInterrupt:
