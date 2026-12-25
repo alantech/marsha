@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from marsha import diff
+from marsha import diff_resume
 from marsha import review
 from marsha import tools
 from marsha.findings import Finding
@@ -135,7 +136,9 @@ def _mock_repo_context_and_validation() -> Any:
                       new=AsyncMock(return_value=('explorer map', 'rules'))), \
          patch.object(diff, '_run_validation_cycle', new=validation), \
          patch.object(diff, 'run_validation_meta_review',
-                      new=AsyncMock(return_value=ValidationMetaResult([], [], 'clean'))):
+                      new=AsyncMock(return_value=ValidationMetaResult([], [], 'clean'))), \
+         patch.object(diff_resume, 'pr_comments',
+                      new=AsyncMock(return_value=([], set()))):
         yield
 
 
@@ -1652,6 +1655,101 @@ def test_review_loop_repairs_validation_failures_before_review() -> None:
         repair_request = call.args[1]
         assert 'make test — FAILED' in repair_request
         assert 'SyntaxError during test collection' in repair_request
+
+
+def test_review_loop_adjudicates_repeated_rejected_validation_failure() -> None:
+    # A validation rejection must have the same escape hatch as a review rejection. The next
+    # failed run is the re-raise: a CLOSE verdict makes only that rejected evidence advisory,
+    # rather than recreating the todo until the validation repair cap is reached.
+    from marsha.diff_validation import ValidationCheck
+
+    panel = AsyncMock(return_value=[])
+    adjudicator = AsyncMock(
+        return_value=('close', 'the locked spec does not require repository-wide lint cleanup'))
+    requests: list[str] = []
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return [
+            ValidationCheck('make test', 'passed', 'tests passed'),
+            ValidationCheck('npm run lint', 'failed', 'unrelated generated scripts'),
+        ]
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        requests.append(request)
+        item = next(entry for entry in ctx.todo_items
+                    if entry.source == 'validation' and not entry.completed)
+        tools.reject_todo_item(ctx, item.id, 'the lint errors are outside the locked spec')
+        tools.clear_completed_todo_checkpoint(ctx)
+        return 'rejected the validation finding'
+
+    implementor = AsyncMock(side_effect=implementor_pass)
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, '_run_implementor', new=implementor), \
+         patch.object(diff, '_run_validation_cycle', new=validated), \
+         patch.object(diff, 'adjudicate_rejected_finding', new=adjudicator):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec', 'test-model', 5, False, False,
+            'make test', True, 'constraints', 1))
+
+    assert clean and remaining == []
+    assert implementor.await_count == 1
+    assert panel.await_count == 1
+    assert adjudicator.await_count == 1
+    assert adjudicator.await_args is not None
+    assert adjudicator.await_args.args[2] == 'the lint errors are outside the locked spec'
+    assert final_checks[0].passed
+    assert final_checks[1].status == 'failed' and not final_checks[1].blocking
+    assert 'does not require repository-wide lint cleanup' in final_checks[1].output
+    assert panel.await_args is not None
+    assert 'npm run lint — FAILED (ADVISORY)' in panel.await_args.kwargs['validation_report']
+
+
+def test_review_loop_mandated_validation_failure_stays_blocking() -> None:
+    # Adjudication fails closed: a MANDATE keeps the failed validator actionable and binding.
+    # Further rejections do not re-adjudicate it or turn the failure into an advisory.
+    from marsha.diff_validation import ValidationCheck
+
+    panel = AsyncMock(return_value=[])
+    adjudicator = AsyncMock(
+        return_value=('mandate', 'the locked spec requires the lint-covered behavior'))
+    requests: list[str] = []
+
+    async def validated(*args: Any, **kwargs: Any) -> list[ValidationCheck]:
+        return [ValidationCheck('make test', 'failed', 'assertion failed')]
+
+    async def implementor_pass(ctx: tools.ToolContext, request: str, *args: Any,
+                               **kwargs: Any) -> str:
+        requests.append(request)
+        item = next(entry for entry in ctx.todo_items
+                    if entry.source == 'validation' and not entry.completed)
+        tools.reject_todo_item(ctx, item.id, 'the spec does not require this repair')
+        tools.clear_completed_todo_checkpoint(ctx)
+        return 'rejected the validation finding'
+
+    implementor = AsyncMock(side_effect=implementor_pass)
+    ctx = tools.ToolContext(phase='implement')
+    _complete_test_todos(ctx)
+    with patch.object(diff, '_review_gate', new=panel), \
+         patch.object(diff, '_run_implementor', new=implementor), \
+         patch.object(diff, '_run_validation_cycle', new=validated), \
+         patch.object(diff, 'adjudicate_rejected_finding', new=adjudicator):
+        clean, remaining, final_checks = asyncio.run(diff._run_review_loop(
+            ctx, '.', 'main', 'main', 'spec', 'test-model', 5, False, False,
+            'make test', True, 'constraints', 1))
+
+    assert not clean and len(remaining) == 1
+    assert final_checks[0].blocking
+    assert panel.await_count == 0
+    assert implementor.await_count == diff.MAX_VALIDATION_FIX_PASSES
+    assert adjudicator.await_count == 1
+    assert '[tool:mandated-findings]' not in requests[0]
+    for request in requests[1:]:
+        assert '[tool:mandated-findings]' in request
+        assert 'MUST fix' in request
+        assert '[tool:ci-review-findings]' not in request
 
 
 def test_run_diff_review_gate_failed_no_commit(tmp_path: Any, capsys: Any) -> None:

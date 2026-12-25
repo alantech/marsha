@@ -175,8 +175,8 @@ _ADJUDICATOR_VERDICT_RE = re.compile(
 
 _ADJUDICATOR_PROMPT = '''\
 You are the specification authority for a design-locked implementation. The implementor rejected
-a review finding, citing the locked specification as the reason. The review panel has now
-re-raised that same finding in a later cycle. The two sides disagree, and only the
+a review or validation finding, citing the locked specification as the reason. The gate has now
+raised that same finding again in a later cycle. The two sides disagree, and only the
 contract — the locked specification, with its recorded interpretation decisions when
 supplied — can settle it.
 
@@ -210,7 +210,7 @@ def _render_adjudication(spec_text: str, finding: Finding, rejection_reason: str
                          re_raised: Finding,
                          spec_decisions: list[str] | tuple[str, ...] = ()) -> str:
     # The self-contained case the adjudicator weighs: the locked spec, the rejected finding with
-    # the implementor's reason, and the panel's re-raise.
+    # the implementor's reason, and the gate's re-raise.
     def _finding_block(f: Finding) -> str:
         location = f' {f["location"]}' if f.get('location') else ''
         lines = [f"[{f.get('name', '')}-{f.get('label', '')}] {f.get('severity', '')}"
@@ -233,7 +233,7 @@ def _render_adjudication(spec_text: str, finding: Finding, rejection_reason: str
         f'{tools.wrap_untrusted("rejected-finding", _finding_block(finding))}\n\n'
         f'Implementor rejection reason:\n'
         f'{tools.wrap_untrusted("rejection-reason", rejection_reason)}\n\n'
-        f"## The panel's re-raise of the same finding\n"
+        f"## The gate's re-raise of the same finding\n"
         f'{tools.wrap_untrusted("re-raised-finding", _finding_block(re_raised))}\n',
     ])
     return '\n\n'.join(parts)
@@ -243,7 +243,7 @@ async def adjudicate_rejected_finding(
         spec_text: str, finding: Finding, rejection_reason: str,
         re_raised: Finding, model: str,
         spec_decisions: list[str] | tuple[str, ...] = ()) -> tuple[str, str]:
-    """Spec-authority adjudication of a finding the implementor rejected and the panel re-raised.
+    """Spec-authority adjudication of a finding the implementor rejected and the gate re-raised.
 
     Returns ``(verdict, reason)`` where ``verdict`` is ``'close'`` (the rejection is
     spec-grounded; the thread is dropped) or ``'mandate'`` (the spec requires the fix; the
