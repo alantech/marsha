@@ -24,7 +24,7 @@ from marsha import refine
 from marsha import term
 from marsha import tools
 from marsha.mappers.base import ContextOverflowError
-from marsha.spec_check import SPEC_CHECK_GROUNDED_NOTE
+from marsha.spec_check import SPEC_CHECK_GROUNDED_NOTE, SPEC_CHECK_REFINE_PASSES
 
 
 @pytest.fixture(autouse=True)
@@ -775,12 +775,16 @@ def test_run_refine_check_mrsh_locked(tmp_path: Any, capsys: Any) -> None:
     with open(p, 'w') as f:
         f.write(_mrsh_spec('the spec'))
 
+    seen_passes: list[int] = []
+
     async def fake_analyze(spec_text: str, **k: Any) -> Any:
+        seen_passes.append(k['passes'])
         return {'compilable': True, 'ambiguities': [], 'errors': []}
 
     with patch.object(refine, 'analyze_spec', new=fake_analyze):
         rc = asyncio.run(refine.run_refine(_args(source=p, check=True)))
     assert rc == 0
+    assert seen_passes == [SPEC_CHECK_REFINE_PASSES]
     cap = capsys.readouterr()
     assert 'Spec is locked' in cap.out
     # The load and analyze phases announce themselves on stderr (stdout stays
@@ -1477,14 +1481,16 @@ def test_run_refine_chat_accepts_a_subsection_mrsh_lock(capsys: Any) -> None:
 
 def test_run_refine_chat_rechecks_the_gate_until_it_clears(capsys: Any) -> None:
     # The chat model's "we are done" is not the spec gate's verdict: a lock that still has open
-    # ambiguities is fed back to the chat (bounded), and only a re-lock the gate clears is shown
+    # ambiguities is fed back to the chat, and only a re-lock the gate clears is shown
     # as a proposal and locked. Here the first lock fails the gate and the second clears it.
     draft = '[[DESIGN:LOCKED]]\n[[NEW:SPEC]]\n' + _mrsh_spec('first draft')
     final = '[[DESIGN:LOCKED]]\n[[NEW:SPEC]]\n' + _mrsh_spec('final spec')
     calls = {'n': 0}
+    passes_seen: list[int] = []
 
     async def gate(spec_text: Any, **k: Any) -> Any:
         calls['n'] += 1
+        passes_seen.append(k['passes'])
         if calls['n'] == 1:
             return {'compilable': True, 'ambiguities': ['the spec leaves X open'],
                     'errors': []}
@@ -1500,19 +1506,22 @@ def test_run_refine_chat_rechecks_the_gate_until_it_clears(capsys: Any) -> None:
     assert res.status == 'locked'
     assert res.payload == {'spec': _mrsh_spec('final spec')}
     assert calls['n'] == 2  # the gate ran on both drafts
+    assert passes_seen == [SPEC_CHECK_REFINE_PASSES] * 2
     out = capsys.readouterr().out
     assert 'first draft' not in out  # the rejected draft was never shown as a proposal
     assert 'Show the proposal now?' in out
 
 
-def test_run_refine_chat_not_locked_when_the_gate_never_clears(capsys: Any) -> None:
-    # Once the re-check budget is spent and the gate still finds open ambiguities, the session
-    # ends without locking: the source is not rewritten and no "design-locked" claim is made.
-    limit = refine.REFINE_LOCK_RECHECK_LIMIT
+def test_run_refine_chat_gate_rechecks_stop_only_at_the_turn_limit(capsys: Any) -> None:
+    # The interactive gate has no separate re-check budget: the assistant may keep resolving
+    # findings until the person aborts or the conversation's normal turn limit arrives.
+    turn_limit = 4
     locks = ['[[DESIGN:LOCKED]]\n[[NEW:SPEC]]\n' + _mrsh_spec(f'draft {i}')
-             for i in range(limit + 1)]
+             for i in range(turn_limit)]
+    gate_calls = {'n': 0}
 
     async def always_open(spec_text: Any, **k: Any) -> Any:
+        gate_calls['n'] += 1
         return {'compilable': True, 'ambiguities': ['still open'], 'errors': []}
 
     with patch.object(refine, 'get_mapper',
@@ -1521,10 +1530,11 @@ def test_run_refine_chat_not_locked_when_the_gate_never_clears(capsys: Any) -> N
         res = asyncio.run(refine.run_refine_chat(
             kind='mrsh', spec_text='SPEC', ambiguities=['a'], errors=[],
             current_repo='', in_repo=False, cwd='/', model=None,
-            max_turns=limit + 3, read_line=lambda: 'y'))
+            max_turns=turn_limit, read_line=lambda: 'y'))
     assert res.status == 'not-locked'
     assert res.payload is None
-    assert 'not locked' in res.detail
+    assert gate_calls['n'] == turn_limit
+    assert 'no turns remain' in res.detail
     assert 'Show the proposal now?' not in capsys.readouterr().out
 
 

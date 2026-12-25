@@ -164,6 +164,7 @@ def test_analyze_spec_grounded_appends_note_and_uses_tools() -> None:
     async def fake_rwt(mapper: Any, request: str, ctx: Any, debug: bool = False,
                        max_rounds: int = 99) -> str:
         captured['completion_mode'] = ctx.completion_mode
+        captured['max_rounds'] = str(max_rounds)
         return out
 
     ctx = tools.ToolContext(phase='refine', workdir='.')
@@ -173,7 +174,57 @@ def test_analyze_spec_grounded_appends_note_and_uses_tools() -> None:
     assert got == {'compilable': True, 'ambiguities': [], 'errors': []}
     # A grounded analysis appends the note and drives the read-only tool loop.
     assert spec_check.SPEC_CHECK_GROUNDED_NOTE in captured['system']
+    assert 'Tool-use strategy for this stage' in captured['system']
+    assert 'existing reusable convention' in captured['system']
+    assert 'Start with one targeted `git grep`' in captured['system']
     assert captured['completion_mode'] == 'submit'
+    assert captured['max_rounds'] == str(spec_check.SPEC_CHECK_MAX_TOOL_ROUNDS)
+
+
+def test_analyze_spec_parallel_passes_union_findings_and_isolate_context() -> None:
+    ctx = tools.ToolContext(
+        phase='refine', workdir='.', categories={'git', 'notes'}, notes=['original'])
+    calls: list[dict[str, Any]] = []
+    active = 0
+    max_active = 0
+
+    async def fake_once(spec_text: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        seed = kwargs['seed']
+        pass_ctx = kwargs['tool_ctx']
+        assert pass_ctx is not None
+        pass_ctx.notes.append(f'pass {seed}')
+        calls.append({'seed': seed, 'ctx': pass_ctx})
+        if seed == 1:
+            return {'compilable': True, 'ambiguities': [], 'errors': []}
+        if seed == 2:
+            return {'compilable': True, 'ambiguities': ['a'], 'errors': []}
+        if seed == 3:
+            return {'compilable': True, 'ambiguities': ['a', 'b'], 'errors': []}
+        return {'compilable': False, 'ambiguities': ['c'], 'errors': ['e']}
+
+    with patch.object(spec_check, '_analyze_spec_once', new=fake_once):
+        result = asyncio.run(spec_check.analyze_spec(
+            'SPEC', tool_ctx=ctx, passes=spec_check.SPEC_CHECK_REFINE_PASSES))
+
+    assert max_active == spec_check.SPEC_CHECK_REFINE_PASSES
+    assert [call['seed'] for call in calls] == [1, 2, 3, 4]
+    assert len({id(call['ctx']) for call in calls}) == 4
+    assert ctx.notes == ['original']  # parallel passes never share mutable tool state
+    assert result == {
+        'compilable': False,
+        'ambiguities': ['a', 'b', 'c'],
+        'errors': ['e'],
+    }
+
+
+def test_analyze_spec_rejects_zero_parallel_passes() -> None:
+    with pytest.raises(ValueError, match='at least 1'):
+        asyncio.run(spec_check.analyze_spec('SPEC', passes=0))
 
 
 def test_analyze_spec_wraps_source_as_untrusted_data() -> None:
