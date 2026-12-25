@@ -13,7 +13,7 @@ from typing import Any
 
 from marsha import tools
 from marsha.refine import SpecSource, load_spec_with_fields
-from marsha.review import _gh, _git, _repo_name, working_tree_clean
+from marsha.review import _gh, _git, working_tree_clean
 
 
 @dataclasses.dataclass
@@ -184,7 +184,11 @@ async def pr_comments(url: str, cwd: str) -> tuple[list[PRComment], set[int]]:
     Replies carry an HTML marker with the root comment ID. That makes fresh resumes idempotent:
     a comment answered by Marsha in a previous process is not implemented or replied to again.
     """
-    repo = await _repo_name(cwd)
+    rc, repo_json, err = await _gh('repo', 'view', '--json', 'nameWithOwner', cwd=cwd)
+    if rc != 0:
+        raise Exception(
+            f'could not resolve the repository owner/name: {err or repo_json}')
+    repo = json.loads(repo_json).get('nameWithOwner', '')
     if not repo:
         raise Exception('could not resolve the repository owner/name')
     number = _pr_number(url)
