@@ -10,14 +10,22 @@ from anthropic.types import Message
 from marsha.config import resolve_model, resolve_strong_model
 from marsha.log import log, progress
 from marsha.llm_client import get_client
-from marsha.mappers.base import (BaseMapper, ContextOverflowError,
-                                 MAX_EMPTY_RESPONSE_RETRIES)
+from marsha.mappers.base import (
+    BaseMapper, ContextOverflowError, DEFAULT_LLM_RETRIES,
+    MAX_EMPTY_RESPONSE_RETRIES, is_transient_http_error, wait_for_llm_retry)
 from marsha.stats import (ensure_price_limit, max_price_enabled,
                           record_usage, stats)
 from marsha.utils import prettify_time_delta
 
 # Get time at startup to make human legible "start times" in the logs
 t0: float = time.time()
+
+_TRANSIENT_ANTHROPIC_ERRORS = (
+    anthropic.APIConnectionError, anthropic.APITimeoutError, anthropic.RateLimitError)
+
+
+def _is_transient_anthropic_error(error: Exception) -> bool:
+    return isinstance(error, _TRANSIENT_ANTHROPIC_ERRORS) or is_transient_http_error(error)
 
 # Anthropic requires max_tokens on every request; use this budget when the
 # caller did not specify one
@@ -73,7 +81,8 @@ def response_text(res: Message) -> str:
 
 
 async def retry_message_create(query: dict[str, Any], model: str | None = None,
-                               max_tries: int = 3, label: str | None = None) -> Message:
+                               max_tries: int = DEFAULT_LLM_RETRIES + 1,
+                               label: str | None = None) -> Message:
     # get_client returns a provider-union; this mapper is only constructed for the Anthropic
     # provider (see mappers.get_mapper), so the concrete client is always an AsyncAnthropic here.
     client = cast(anthropic.AsyncAnthropic, get_client())
@@ -86,7 +95,9 @@ async def retry_message_create(query: dict[str, Any], model: str | None = None,
         query['max_tokens'] = DEFAULT_MAX_TOKENS
     log(f'-> {label}: request sent (model={model})')
     empty_response_retries = 0
+    attempt = 0
     while True:
+        attempt += 1
         ensure_price_limit(query['model'])
         try:
             # Streaming is required by the API for requests that may take long
@@ -100,18 +111,16 @@ async def retry_message_create(query: dict[str, Any], model: str | None = None,
                 # can compact the prompt rather than retry a prompt that cannot fit.
                 if query['model'] != resolve_strong_model():
                     query['model'] = resolve_strong_model()
-                else:
-                    raise ContextOverflowError(
-                        f'prompt exceeds context window: {message}')
-            max_tries = max_tries - 1
-            if max_tries == 0:
-                raise e
-            time.sleep(3 / max_tries)
+                    continue
+                raise ContextOverflowError(
+                    f'prompt exceeds context window: {message}')
+            if not _is_transient_anthropic_error(e) or attempt >= max_tries:
+                raise
+            await wait_for_llm_retry(attempt, max_tries - 1, label, e)
         except Exception as e:
-            max_tries = max_tries - 1
-            if max_tries == 0:
-                raise e
-            time.sleep(3 / max_tries)
+            if not _is_transient_anthropic_error(e) or attempt >= max_tries:
+                raise
+            await wait_for_llm_retry(attempt, max_tries - 1, label, e)
         else:
             text = response_text(out)
             total_in, cache_read, cache_write = cache_slices(out.usage)
@@ -155,7 +164,7 @@ class ClaudeMapper(BaseMapper):
     stats_stage: str | None
 
     def __init__(self, system: str, model: str | None = None, max_tokens: int | None = None,
-                 reasoning_effort: str | None = None, seed: int | None = None, max_retries: int = 3,
+                 reasoning_effort: str | None = None, seed: int | None = None, max_retries: int = DEFAULT_LLM_RETRIES,
                  n_results: int = 1, stats_stage: str | None = None,
                  label: str | None = None, cache_stable_prefix: int = 0) -> None:
         BaseMapper.__init__(self)
@@ -216,15 +225,15 @@ class ClaudeMapper(BaseMapper):
                 reses = []
                 for _ in range(self.n_results):
                     reses.append(await retry_message_create(
-                        dict(query_obj), self.model, self.max_retries, self.label))
+                        dict(query_obj), self.model, self.max_retries + 1, self.label))
             else:
                 reses = list(await asyncio.gather(*[
                     retry_message_create(
-                        dict(query_obj), self.model, self.max_retries, self.label)
+                        dict(query_obj), self.model, self.max_retries + 1, self.label)
                     for _ in range(self.n_results)
                 ]))
         else:
-            reses = [await retry_message_create(query_obj, self.model, self.max_retries, self.label)]
+            reses = [await retry_message_create(query_obj, self.model, self.max_retries + 1, self.label)]
 
         if self.stats_stage is not None:
             stats.stage_update(self.stats_stage, [

@@ -44,7 +44,8 @@ from marsha.mappers.base import ContextOverflowError
 from marsha.review import (
     _run, _gh, _repo_name, linear_context, gh_available, linear_available,
 )
-from marsha.spec_check import analyze_spec, SPEC_CHECK_GROUNDED_NOTE
+from marsha.spec_check import (
+    SPEC_CHECK_GROUNDED_NOTE, SPEC_CHECK_REFINE_PASSES, analyze_spec)
 from marsha.term import print_diagnostic
 from marsha.utils import read_file, write_file_no_follow
 
@@ -59,11 +60,6 @@ REFINE_SPEC_LIMIT = 48_000
 REFINE_PROMPT_RESERVE_TOKENS = 2_000
 # Cap the read-only tool loop within a single assistant turn.
 REFINE_MAX_TOOL_ROUNDS = 10
-# A lock that does not clear the spec gate (the same analyze_spec `marsha diff` runs before
-# implementing) is fed back to the chat to resolve, bounded: once this many re-checks have
-# rejected the design the session ends without locking, so a rewrite that never reaches the
-# gate's bar is not written as design-locked (and then rejected by `marsha diff`).
-REFINE_LOCK_RECHECK_LIMIT = 3
 # The refine step probes the external endpoints a spec names before a design is locked in (a
 # dead API must not be locked into a spec the compile will trust, on the model's say-so). This
 # is the probe's network timeout — well under the page-fetch timeout: it is a liveness check on
@@ -1070,8 +1066,9 @@ async def run_refine_chat(*, kind: str, spec_text: str, ambiguities: list[str],
     # run_refine, and grown by keep answers at the lock gate): exempted from the probe.
     approved: set[str] = set(approved_endpoints or ())
     # How many times a locked design has been rejected by the spec gate and fed back to the
-    # chat to resolve (bounded by REFINE_LOCK_RECHECK_LIMIT). A session-wide total, so the chat
-    # cannot spend unlimited re-checks by interleaving questions between re-locks.
+    # chat to resolve. This is progress display only: refine is interactive, so the person can
+    # keep resolving gate findings or abort; the overall conversation turn limit is the only
+    # automatic bound.
     gate_rechecks = 0
     try:
         for turn in range(max_turns):
@@ -1151,16 +1148,16 @@ async def run_refine_chat(*, kind: str, spec_text: str, ambiguities: list[str],
             # runs before implementing — before it is presented as a proposal: the chat model's
             # "we are done" is not the gate's verdict, and a rewrite that still has open
             # ambiguities would be written as design-locked and then rejected by `marsha diff`.
-            # A lock the gate rejects is fed back to the chat (bounded by
-            # REFINE_LOCK_RECHECK_LIMIT) to resolve rather than shown as locked; a .mrsh is
-            # checked ungrounded, exactly as `diff` checks it.
+            # A lock the gate rejects is fed back to the chat to resolve rather than shown as
+            # locked; a .mrsh is checked ungrounded, exactly as `diff` checks it.
             if locked and payload is not None and not format_errors:
                 gate_ctx = None if kind == 'mrsh' else tool_ctx
                 print('Checking the locked design against the spec gate...',
                       file=sys.stderr)
                 try:
-                    gate = await analyze_spec(_payload_text(kind, payload),
-                                              tool_ctx=gate_ctx, debug=debug)
+                    gate = await analyze_spec(
+                        _payload_text(kind, payload), tool_ctx=gate_ctx, debug=debug,
+                        passes=SPEC_CHECK_REFINE_PASSES)
                 except Exception as e:
                     return ChatResult(
                         'error', None,
@@ -1168,13 +1165,6 @@ async def run_refine_chat(*, kind: str, spec_text: str, ambiguities: list[str],
                         'the source was not modified. Re-run refine.')
                 gate_items = _spec_gate_issues(gate)
                 if gate_items:
-                    if gate_rechecks >= REFINE_LOCK_RECHECK_LIMIT:
-                        return ChatResult(
-                            'not-locked', None,
-                            f'The spec-check gate still sees {len(gate_items)} open '
-                            f'ambiguity(ies) after the refine conversation; the design is '
-                            f'not locked and the source was not modified. Re-run refine to '
-                            f'keep resolving them, or resolve them manually and re-run.')
                     if turn == max_turns - 1:
                         return ChatResult(
                             'not-locked', None,
@@ -1184,7 +1174,7 @@ async def run_refine_chat(*, kind: str, spec_text: str, ambiguities: list[str],
                     gate_rechecks += 1
                     print(f'Note: the spec-check gate still sees {len(gate_items)} open '
                           f'ambiguity(ies); the assistant is resolving them (re-check '
-                          f'{gate_rechecks}/{REFINE_LOCK_RECHECK_LIMIT}).', file=sys.stderr)
+                          f'{gate_rechecks}).', file=sys.stderr)
                     messages.append({'role': 'assistant', 'content': text})
                     messages.append(
                         {'role': 'user', 'content':
@@ -1272,7 +1262,7 @@ async def run_refine_chat(*, kind: str, spec_text: str, ambiguities: list[str],
                         try:
                             gate = await analyze_spec(
                                 _payload_text(kind, payload), tool_ctx=gate_ctx,
-                                debug=debug)
+                                debug=debug, passes=SPEC_CHECK_REFINE_PASSES)
                             followup_gate = _spec_gate_issues(gate)
                         except Exception as e:
                             return ChatResult(
@@ -1692,7 +1682,8 @@ async def run_refine(args: Any) -> int:
               'before locking.', file=sys.stderr)
     print('Analyzing the spec for open ambiguities...', file=sys.stderr)
     try:
-        check = await analyze_spec(spec_text, tool_ctx=tool_ctx, debug=debug)
+        check = await analyze_spec(spec_text, tool_ctx=tool_ctx, debug=debug,
+                                   passes=SPEC_CHECK_REFINE_PASSES)
     except Exception as e:
         print(f'error: spec analysis failed: {e}', file=sys.stderr)
         return 1

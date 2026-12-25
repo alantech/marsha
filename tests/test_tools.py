@@ -1844,6 +1844,27 @@ def test_whole_turn_validation_counts_beyond_the_extractor_cap() -> None:
     assert len(tools._commands_across_turn(text, trailing)) == 19
 
 
+def test_repeated_identical_commands_collapse_to_one_tool_call() -> None:
+    # The observed spec-check degeneration can repeat one valid search dozens or hundreds of
+    # times, sometimes with a short result-looking line after it. There is one clear intent:
+    # run that command once and return its result.
+    repeated = '\n'.join(['$ git grep needle'] * 125)
+    mapper = ScriptedMapper([
+        repeated + '\n{"compilable":true,"ambiguities":[]}',
+        DOC + '\n$ finished',
+    ])
+    with patch.object(tools, 'execute_command', new=AsyncMock(return_value='SEARCH')) as execute:
+        result = asyncio.run(tools.run_with_tools(
+            mapper, 'Inspect the repository.', tools.ToolContext('refine')))
+
+    assert result == DOC
+    assert execute.await_count == 1
+    await_args = execute.await_args
+    assert await_args is not None
+    assert await_args.args[1:] == ('git', ['grep', 'needle'])
+    assert '[tool:git]' in mapper.calls[1][-1]['content']
+
+
 def test_repeated_multi_command_batches_raise_tool_failure_limit() -> None:
     # A model that keeps issuing multi-command responses is bounced the allowed number of
     # times, then the stage fails: the repeated violation is a protocol death, not a loop.

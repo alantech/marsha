@@ -4226,6 +4226,36 @@ def _strip_trailing_garbage(text: str) -> str:
     return candidate if extract_pending_commands(candidate) else text
 
 
+def _collapse_repeated_trailing_commands(text: str) -> tuple[str, int]:
+    """Collapse a trailing run of the exact same valid command to one command.
+
+    Long Codex responses can degenerate into the same search repeated dozens of times. One
+    command per response means the extra copies carry no additional intent; executing the first
+    once gets the tool result the model is waiting for and avoids a purely mechanical protocol
+    death. Different commands, malformed commands, and literal blocks are never collapsed.
+    Returns ``(text, collapsed_count)``.
+    """
+    lines = text.rstrip().splitlines()
+    end = len(lines)
+    start = end
+    while start > 0:
+        stripped = lines[start - 1].strip()
+        if not stripped.startswith('$'):
+            break
+        parsed = _parse_command_line(stripped)
+        if parsed is None or parsed.malformed:
+            break
+        start -= 1
+    count = end - start
+    if count < 2:
+        return text, 0
+    first = lines[start].strip()
+    if any(lines[i].strip() != first for i in range(start + 1, end)):
+        return text, 0
+    collapsed = '\n'.join(lines[:start] + [lines[start]])
+    return collapsed, count
+
+
 def extract_pending_command(text: Any) -> PendingCommand | None:
     """Backward-compatible single-command extractor (returns the first of
     extract_pending_commands, or None)."""
@@ -4813,11 +4843,19 @@ async def run_with_tools(mapper: _MapperLike, request: str, ctx: ToolContext | N
         # turn until the session is failed.
         if isinstance(text, str):
             normalized = _strip_trailing_garbage(text)
-            if normalized != text:
+            normalized, repeated_count = _collapse_repeated_trailing_commands(
+                normalized)
+            if repeated_count:
                 if debug:
                     debug_print(
+                        f'[tools] collapsed {repeated_count} repeated identical commands')
+                log(f'tools: collapsed {repeated_count} repeated identical commands into one')
+            if normalized != text:
+                if repeated_count == 0 and debug:
+                    debug_print(
                         '[tools] dropped trailing text after the command (salvaged)')
-                log('tools: dropped trailing text after the command (salvaged)')
+                if repeated_count == 0:
+                    log('tools: dropped trailing text after the command (salvaged)')
                 text = normalized
         pending_cmds = extract_pending_commands(text)
         if not pending_cmds:

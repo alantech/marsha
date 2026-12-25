@@ -11,14 +11,22 @@ from openai.types.chat import ChatCompletion
 from marsha.config import is_local_backend, resolve_model, resolve_strong_model
 from marsha.log import log, progress
 from marsha.llm_client import get_client, using_chatgpt_auth, using_codex_access_token
-from marsha.mappers.base import (BaseMapper, ContextOverflowError,
-                                 MAX_EMPTY_RESPONSE_RETRIES)
+from marsha.mappers.base import (
+    BaseMapper, ContextOverflowError, DEFAULT_LLM_RETRIES,
+    MAX_EMPTY_RESPONSE_RETRIES, is_transient_http_error, wait_for_llm_retry)
 from marsha.stats import (ensure_price_limit, ensure_usage_available,
                           record_usage, stats)
 from marsha.utils import prettify_time_delta
 
 # Get time at startup to make human legible "start times" in the logs
 t0: float = time.time()
+
+_TRANSIENT_OPENAI_ERRORS = (
+    openai.APIConnectionError, openai.APITimeoutError, openai.RateLimitError)
+
+
+def _is_transient_openai_error(error: Exception) -> bool:
+    return isinstance(error, _TRANSIENT_OPENAI_ERRORS) or is_transient_http_error(error)
 
 
 def uses_completion_tokens(model: str) -> bool:
@@ -30,8 +38,8 @@ def uses_completion_tokens(model: str) -> bool:
 
 
 async def retry_chat_completion(query: dict[str, Any], model: str | None = None,
-                                max_tries: int = 3, n_results: int = 1,
-                                label: str | None = None) -> ChatCompletion:
+                                max_tries: int = DEFAULT_LLM_RETRIES + 1,
+                                n_results: int = 1, label: str | None = None) -> ChatCompletion:
     # get_client returns a provider-union; this mapper is only constructed for the OpenAI
     # provider (see mappers.get_mapper), so the concrete client is always an AsyncOpenAI here.
     client = cast(openai.AsyncOpenAI, get_client())
@@ -45,7 +53,9 @@ async def retry_chat_completion(query: dict[str, Any], model: str | None = None,
         query['max_completion_tokens'] = query.pop('max_tokens')
     log(f'-> {label}: request sent (model={model}, n={n_results})')
     empty_response_retries = 0
+    attempt = 0
     while True:
+        attempt += 1
         ensure_price_limit(query['model'])
         try:
             out = cast(ChatCompletion, await client.chat.completions.create(**query))
@@ -57,18 +67,16 @@ async def retry_chat_completion(query: dict[str, Any], model: str | None = None,
                 # compact the prompt rather than retry a prompt that cannot fit.
                 if not is_local_backend() and query['model'] != resolve_strong_model():
                     query['model'] = resolve_strong_model()
-                else:
-                    raise ContextOverflowError(
-                        f'prompt exceeds context window: {e}')
-            max_tries = max_tries - 1
-            if max_tries == 0:
-                raise e
-            time.sleep(3 / max_tries)
+                    continue
+                raise ContextOverflowError(
+                    f'prompt exceeds context window: {e}')
+            if not _is_transient_openai_error(e) or attempt >= max_tries:
+                raise
+            await wait_for_llm_retry(attempt, max_tries - 1, label, e)
         except Exception as e:
-            max_tries = max_tries - 1
-            if max_tries == 0:
-                raise e
-            time.sleep(3 / max_tries)
+            if not _is_transient_openai_error(e) or attempt >= max_tries:
+                raise
+            await wait_for_llm_retry(attempt, max_tries - 1, label, e)
         else:
             t2 = time.time()
             total_tokens = out.usage.total_tokens if out.usage is not None else 9001
@@ -161,7 +169,9 @@ async def _retry_one_response(query: dict[str, Any], model: str, max_tries: int,
     log(f'-> {label}: request sent (model={model})')
     t1 = time.time()
     empty_response_retries = 0
+    attempt = 0
     while True:
+        attempt += 1
         ensure_price_limit(model)
         try:
             if codex_backend:
@@ -175,18 +185,16 @@ async def _retry_one_response(query: dict[str, Any], model: str, max_tries: int,
                 # backend, so the strong model is always reachable here).
                 if not is_local_backend() and model != resolve_strong_model():
                     model = resolve_strong_model()
-                else:
-                    raise ContextOverflowError(
-                        f'prompt exceeds context window: {e}')
-            max_tries = max_tries - 1
-            if max_tries == 0:
-                raise e
-            time.sleep(3 / max_tries)
+                    continue
+                raise ContextOverflowError(
+                    f'prompt exceeds context window: {e}')
+            if not _is_transient_openai_error(e) or attempt >= max_tries:
+                raise
+            await wait_for_llm_retry(attempt, max_tries - 1, label, e)
         except Exception as e:
-            max_tries = max_tries - 1
-            if max_tries == 0:
-                raise e
-            time.sleep(3 / max_tries)
+            if not _is_transient_openai_error(e) or attempt >= max_tries:
+                raise
+            await wait_for_llm_retry(attempt, max_tries - 1, label, e)
         else:
             t2 = time.time()
             usage = getattr(out, 'usage', None)
@@ -231,8 +239,8 @@ async def _retry_one_response(query: dict[str, Any], model: str, max_tries: int,
 
 
 async def retry_responses_completion(query: dict[str, Any], model: str | None = None,
-                                     max_tries: int = 3, n_results: int = 1,
-                                     label: str | None = None,
+                                     max_tries: int = DEFAULT_LLM_RETRIES + 1,
+                                     n_results: int = 1, label: str | None = None,
                                      codex_backend: bool = False) -> list[Any]:
     """Responses API analog of retry_chat_completion, used when running on a ChatGPT
     account sign-in or a Codex access token: both reference implementations (OpenCode,
@@ -264,7 +272,8 @@ class ChatGPTMapper(BaseMapper):
     cache_stable_prefix: int
 
     def __init__(self, system: str, model: str | None = None, max_tokens: int | None = None,
-                 reasoning_effort: str | None = None, seed: int | None = None, max_retries: int = 3,
+                 reasoning_effort: str | None = None, seed: int | None = None,
+                 max_retries: int = DEFAULT_LLM_RETRIES,
                  n_results: int = 1, stats_stage: str | None = None,
                  label: str | None = None, cache_stable_prefix: int = 0) -> None:
         BaseMapper.__init__(self)
@@ -305,7 +314,8 @@ class ChatGPTMapper(BaseMapper):
             # Best-effort reproducibility. Some reasoning models (gpt-5-mini) ignore it; the
             # parameter is harmless where it is not honored.
             query_obj['seed'] = self.seed
-        res = await retry_chat_completion(query_obj, self.model, self.max_retries, self.n_results, self.label)
+        res = await retry_chat_completion(
+            query_obj, self.model, self.max_retries + 1, self.n_results, self.label)
 
         if self.stats_stage is not None:
             stats.stage_update(self.stats_stage, [res])
@@ -333,7 +343,7 @@ class ChatGPTMapper(BaseMapper):
         # The Responses API has no `seed`; best-effort reproducibility is unavailable on
         # this path.
         results = await retry_responses_completion(
-            query_obj, self.model, self.max_retries, self.n_results, self.label,
+            query_obj, self.model, self.max_retries + 1, self.n_results, self.label,
             codex_backend=codex_backend)
         if self.stats_stage is not None:
             stats.stage_update(self.stats_stage, results)

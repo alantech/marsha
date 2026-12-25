@@ -8,6 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import anthropic
+import httpx2
+import openai
 
 from marsha.mappers import chatgpt, claude
 from marsha import stats
@@ -505,3 +508,139 @@ def test_capped_claude_multiple_results_are_serialized_at_limit() -> None:
             asyncio.run(mapper.run('prompt'))
 
     assert calls == ['claude-sonnet-5']
+
+
+def test_chatgpt_transient_errors_retry_with_exponential_backoff() -> None:
+    calls: list[bool] = []
+    delays: list[float] = []
+
+    async def create(**_query: object) -> SimpleNamespace:
+        calls.append(True)
+        if len(calls) <= 3:
+            raise openai.APIConnectionError(request=httpx2.Request('GET', 'https://example.test'))
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content='answer'), finish_reason='stop')],
+            usage=SimpleNamespace(total_tokens=3, prompt_tokens=2, completion_tokens=1))
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch('marsha.mappers.chatgpt.asyncio.sleep', new=sleep):
+        result = asyncio.run(chatgpt.retry_chat_completion({}, model='gpt-6-luna'))
+
+    assert result.choices[0].message.content == 'answer'
+    assert len(calls) == 4  # initial attempt + three retries
+    assert delays == [1, 2, 4]
+
+
+def test_responses_transient_errors_retry_with_exponential_backoff() -> None:
+    calls: list[bool] = []
+    delays: list[float] = []
+
+    async def create(**_query: object) -> SimpleNamespace:
+        calls.append(True)
+        if len(calls) <= 3:
+            raise openai.APIConnectionError(request=httpx2.Request('GET', 'https://example.test'))
+        return SimpleNamespace(
+            output_text='answer',
+            usage=SimpleNamespace(
+                input_tokens=2, output_tokens=1, total_tokens=3,
+                input_tokens_details=SimpleNamespace(cached_tokens=0)))
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch('marsha.mappers.chatgpt.asyncio.sleep', new=sleep):
+        result = asyncio.run(chatgpt.retry_responses_completion(
+            {}, model='gpt-6-luna'))
+
+    assert result[0].output_text == 'answer'
+    assert len(calls) == 4
+    assert delays == [1, 2, 4]
+
+
+def test_claude_transient_errors_retry_with_exponential_backoff() -> None:
+    calls: list[bool] = []
+    delays: list[float] = []
+
+    class Stream:
+        async def __aenter__(self) -> Stream:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get_final_message(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                content=[SimpleNamespace(type='text', text='answer')],
+                usage=SimpleNamespace(input_tokens=2, output_tokens=1),
+                stop_reason='end_turn', model='claude-sonnet-5')
+
+    class Messages:
+        def stream(self, **_query: object) -> Stream:
+            calls.append(True)
+            if len(calls) <= 3:
+                raise anthropic.APIConnectionError(request=httpx2.Request('GET', 'https://example.test'))
+            return Stream()
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    client = SimpleNamespace(messages=Messages())
+    with patch.object(claude, 'get_client', return_value=client), \
+            patch('marsha.mappers.claude.asyncio.sleep', new=sleep):
+        result = asyncio.run(claude.retry_message_create({}, model='claude-sonnet-5'))
+
+    assert claude.response_text(result) == 'answer'
+    assert len(calls) == 4
+    assert delays == [1, 2, 4]
+
+
+def test_transient_errors_stop_after_three_retries() -> None:
+    calls: list[bool] = []
+    delays: list[float] = []
+
+    async def create(**_query: object) -> SimpleNamespace:
+        calls.append(True)
+        raise openai.APIConnectionError(request=httpx2.Request('GET', 'https://example.test'))
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch('marsha.mappers.chatgpt.asyncio.sleep', new=sleep):
+        with pytest.raises(openai.APIConnectionError):
+            asyncio.run(chatgpt.retry_chat_completion({}, model='gpt-6-luna'))
+
+    assert len(calls) == 4
+    assert delays == [1, 2, 4]
+
+
+def test_deterministic_request_errors_do_not_retry() -> None:
+    calls: list[bool] = []
+    delays: list[float] = []
+
+    async def create(**_query: object) -> SimpleNamespace:
+        calls.append(True)
+        raise ValueError('deterministic invalid request')
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    with patch.object(chatgpt, 'get_client', return_value=client), \
+            patch('marsha.mappers.chatgpt.asyncio.sleep', new=sleep):
+        with pytest.raises(ValueError, match='deterministic invalid request'):
+            asyncio.run(chatgpt.retry_chat_completion({}, model='gpt-6-luna'))
+
+    assert len(calls) == 1
+    assert delays == []
