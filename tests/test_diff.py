@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from marsha import diff
+from marsha import diff_resume
 from marsha import review
 from marsha import tools
 from marsha.findings import Finding
@@ -135,7 +136,9 @@ def _mock_repo_context_and_validation() -> Any:
                       new=AsyncMock(return_value=('explorer map', 'rules'))), \
          patch.object(diff, '_run_validation_cycle', new=validation), \
          patch.object(diff, 'run_validation_meta_review',
-                      new=AsyncMock(return_value=ValidationMetaResult([], [], 'clean'))):
+                      new=AsyncMock(return_value=ValidationMetaResult([], [], 'clean'))), \
+         patch.object(diff_resume, 'pr_comments',
+                      new=AsyncMock(return_value=([], set()))):
         yield
 
 

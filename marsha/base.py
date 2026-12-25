@@ -286,6 +286,11 @@ diff_parser.add_argument('--no-pr', action='store_true',
                          'review gate the branch is pushed, the PR is created '
                          'automatically, and the branch CI is polled, with failed runs '
                          'fed back as bounded fix rounds until green.')
+diff_parser.add_argument('--resume', nargs='?', const=True, default=None, metavar='PR',
+                         help='Resume an interrupted implementation. With a PR number, check '
+                         'out that PR as needed and continue its CI loop. Without a value, '
+                         'preserve the current working tree and continue from the source '
+                         'given with --linear, --issue, or a .mrsh path.')
 diff_parser.add_argument('--target', default='python',
                          help='Target language (for runtime setup; the implementation follows '
                          'the repository\'s own conventions). Default: python.')
